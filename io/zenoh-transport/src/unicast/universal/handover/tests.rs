@@ -1203,6 +1203,86 @@ fn an_orderly_close_sends_what_was_admitted() {
     assert_eq!(rig.used(), 0);
 }
 
+// Whoever ends the pending queries of the face of this transport stops its queries first. The
+// call returns every query that was handed over and has not started, whether the task has
+// taken it or not, and none of them is sent afterwards; a query that had started is not
+// returned; everything else goes on.
+#[test]
+fn stopping_the_queries_returns_those_that_have_not_started() {
+    let mut rig = Rig::new(conf());
+    // The first query is in the batch that the link is writing.
+    rig.admit_until(&query(1, None), 0, 1_000).unwrap();
+    assert!(rig.start_write(0));
+    // The second is in its queue, the third is handed over and not yet taken.
+    rig.admit_until(&query(2, None), 0, 1_000).unwrap();
+    assert!(!rig.start_write(0));
+    rig.admit_until(&query(3, None), 0, 1_000).unwrap();
+    rig.admit(&put(DATA, 10), 0).unwrap();
+
+    let mut stopped: Vec<_> = rig
+        .sender
+        .stop_requests()
+        .into_iter()
+        .map(|u| (u.rid, u.reason))
+        .collect();
+    stopped.sort_by_key(|(rid, _)| *rid);
+    assert_eq!(
+        stopped,
+        [
+            (2, UndeliveredReason::NotDelivered),
+            (3, UndeliveredReason::NotDelivered)
+        ]
+    );
+    // No query is taken any more: its branch ends with the face.
+    assert_eq!(
+        rig.admit_until(&query(4, None), 0, 1_000),
+        Err(Refusal::Closed)
+    );
+    assert!(rig.sender.stop_requests().is_empty());
+
+    rig.complete_write(1);
+    rig.pump(1);
+    assert_eq!(rig.seen(), [Seen::Request(1), Seen::Put(DATA, 10, 0)]);
+    // They are not reported a second time.
+    assert!(rig.undelivered().is_empty());
+    assert_eq!(rig.sender.status().queries_undelivered, 2);
+    assert_eq!(rig.used(), 0);
+    assert_eq!(rig.task.as_ref().unwrap().nodes(), 0);
+}
+
+// The reports that waited to be taken are returned with the queries that are stopped, and a
+// query that the task gives up afterwards is not among the stopped ones twice.
+#[test]
+fn stopping_the_queries_returns_the_reports_that_waited() {
+    let mut rig = Rig::new(conf());
+    rig.admit(&put(DATA, 900), 0).unwrap();
+    assert!(rig.start_write(0));
+    // Expired in its queue, and reported: the report waits.
+    rig.admit(&query(5, Some(Duration::from_millis(50))), 0)
+        .unwrap();
+    assert!(!rig.start_write(50));
+    // Queued.
+    rig.admit(&query(6, None), 50).unwrap();
+    assert!(!rig.start_write(50));
+    let stopped: Vec<_> = rig
+        .sender
+        .stop_requests()
+        .into_iter()
+        .map(|u| (u.rid, u.reason))
+        .collect();
+    assert_eq!(
+        stopped,
+        [
+            (5, UndeliveredReason::Expired),
+            (6, UndeliveredReason::NotDelivered)
+        ]
+    );
+    // The sender ends: the stopped query is discarded without another report.
+    rig.task.take().unwrap().abort();
+    assert!(rig.undelivered().is_empty());
+    assert_eq!(rig.pool.in_use(), 0);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Conditions of the second design review
 // ---------------------------------------------------------------------------------------------

@@ -168,6 +168,20 @@ impl TransportUnicast {
         transport.schedule_request(message, lifetime)
     }
 
+    /// For a handler that is about to end the pending queries of this transport, while the
+    /// transport may still be running: no query is started from here on, and the queries that
+    /// the transport took and did not start are returned, with those that it had not yet
+    /// reported through
+    /// [`TransportPeerEventHandler::handle_undelivered`](crate::TransportPeerEventHandler).
+    /// A query that is not returned had started: it may execute.
+    ///
+    /// Never waits for the link or for a task of the transport. Empty on a transport that
+    /// does not own its messages.
+    pub fn stop_requests(&self) -> ZResult<Vec<Undelivered>> {
+        let transport = self.get_inner()?;
+        Ok(transport.stop_requests())
+    }
+
     #[inline(always)]
     pub async fn close(&self) -> ZResult<()> {
         // Return Ok if the transport has already been closed

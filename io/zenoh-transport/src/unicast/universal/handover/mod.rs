@@ -27,11 +27,11 @@
 
 use std::{
     any::Any,
-    collections::{LinkedList, VecDeque},
+    collections::{HashMap, LinkedList, VecDeque},
     mem::size_of,
     num::NonZeroUsize,
     sync::{
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc, Mutex, Weak,
     },
     time::{Duration, Instant},
@@ -98,10 +98,13 @@ pub(super) const KEY_CHARGE: usize = TABLE * (size_of::<(ExprId, u32)>() + 1);
 /// What an undeclaration is charged for the wait for the last use of its id.
 pub(super) const PARK_CHARGE: usize =
     TABLE * (size_of::<(ExprId, Box<Entry>)>() + 1) + ORDERED * size_of::<(Instant, ExprId)>();
-/// What a query is charged for what it keeps besides its bytes, and for its place among the
-/// queries whose routing branch ends early.
-pub(super) const REQUEST_CHARGE: usize =
-    size_of::<RequestMeta>() + ALLOCATION + ORDERED * size_of::<(Instant, u64, usize)>();
+/// What a query is charged for what it keeps besides its bytes, for its place among the
+/// queries whose routing branch ends early, and for its place among those that have not
+/// started.
+pub(super) const REQUEST_CHARGE: usize = size_of::<RequestMeta>()
+    + ALLOCATION
+    + ORDERED * size_of::<(Instant, u64, usize)>()
+    + TABLE * (size_of::<(u64, Waiting)>() + 1);
 /// What a reply-loss record is charged, from its admission until the final of its query: its
 /// node in the list of what is handed over, then its query among those with lost replies.
 pub(crate) const LOSS_CHARGE: usize =
@@ -388,7 +391,36 @@ pub(super) struct RequestMeta {
     /// or with the default one, counted from the moment routing made the branch (from the
     /// admission, for a query that comes without a branch).
     pub(super) branch_end: Instant,
-    pub(super) branch: Option<Weak<dyn Any + Send + Sync>>,
+    /// The name of the query among those that have not started ([`Unstarted`]).
+    pub(super) token: u64,
+}
+
+/// A query that has not started: its request id and the handle of its routing branch.
+type Waiting = (RequestId, Option<Weak<dyn Any + Send + Sync>>);
+
+/// The queries that were handed over and have not started.
+///
+/// A query starts (the batch with its first byte is made), is given up by the sender (refused
+/// at the fence, expired, discarded at the close), or is taken by [`Sender::stop_requests`]:
+/// each of these happens with this table locked, and exactly one of them happens to a query.
+#[derive(Default)]
+struct Unstarted {
+    /// No query is started any more.
+    stopped: bool,
+    waiting: HashMap<u64, Waiting>,
+}
+
+/// What the task of the sender is told when it is about to start a query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Start {
+    /// Its first byte is in the batch: from here on it may execute.
+    Started,
+    /// The batch has no room for it.
+    NoRoom,
+    /// It was taken by [`Sender::stop_requests`], which reported it: it is not sent.
+    Stopped,
+    /// Every branch of its query has ended: nobody waits for it, it is not sent.
+    Over,
 }
 
 pub(super) struct Entry {
@@ -484,7 +516,12 @@ pub(crate) struct Sender {
     entries: AtomicUsize,
     block_first: [AtomicBool; Priority::NUM],
     loss_records: AtomicUsize,
+    /// Locked alone, or inside `requests`.
     undelivered: Mutex<VecDeque<Undelivered>>,
+    requests: Mutex<Unstarted>,
+    /// Mirror of `stopped` in `requests`, for the check before any work.
+    requests_stopped: AtomicBool,
+    next_request: AtomicU64,
     pub(crate) counters: Counters,
     /// Something was handed over, sealed or closed: the task of the sender has work.
     pub(crate) wake: tokio::sync::Notify,
@@ -527,6 +564,9 @@ impl Sender {
             block_first: Default::default(),
             loss_records: AtomicUsize::new(0),
             undelivered: Mutex::new(VecDeque::new()),
+            requests: Mutex::new(Unstarted::default()),
+            requests_stopped: AtomicBool::new(false),
+            next_request: AtomicU64::new(0),
             counters: Counters::default(),
             wake: tokio::sync::Notify::new(),
             completion_wake: tokio::sync::Notify::new(),
@@ -577,6 +617,10 @@ impl Sender {
                 (Class::Reserve, None, false)
             }
         };
+        if class == Class::Request && self.requests_stopped.load(Ordering::Acquire) {
+            // The face of this transport is being closed: its pending queries end with it.
+            return Err(self.refused(Refusal::Closed));
+        }
         let branch = lifetime.and_then(|l| l.branch.clone());
 
         // A droppable message is admitted while its priority holds less than the queue of an
@@ -673,12 +717,27 @@ impl Sender {
                     Some(lifetime) => lifetime.expiry,
                     None => now + r.ext_timeout.unwrap_or(self.conf.default_query_timeout),
                 };
-                request = Some(Box::new(RequestMeta {
+                let token = self.next_request.fetch_add(1, Ordering::Relaxed);
+                let meta = Box::new(RequestMeta {
                     body_offset: room + head.unwrap_or(0),
                     timeout: r.ext_timeout,
                     branch_end,
-                    branch: branch.clone(),
-                }));
+                    token,
+                });
+                // From here on the query is one of those that have not started.
+                let stopped = {
+                    let mut requests = self.requests.lock().unwrap();
+                    if !requests.stopped {
+                        requests.waiting.insert(token, (r.id, branch.clone()));
+                    }
+                    requests.stopped
+                };
+                if stopped {
+                    self.release(&charge);
+                    give_slot_back(self);
+                    return Err(self.refused(Refusal::Closed));
+                }
+                request = Some(meta);
                 Some(branch_end.min(now + self.conf.max_age))
             }
             _ => Some(now + self.conf.max_age),
@@ -724,10 +783,44 @@ impl Sender {
         }
         for item in prepared.item {
             if let Item::Entry(entry) = item {
+                if let Some(meta) = entry.request.as_ref() {
+                    // Its branch ends with the transport.
+                    self.requests.lock().unwrap().waiting.remove(&meta.token);
+                }
                 self.forget(&entry);
             }
         }
         Err(self.refused(Refusal::Closed))
+    }
+
+    /// Stops the queries of this transport, for whoever is about to end the pending queries
+    /// of its face: no query is started from here on, and every query that was handed over
+    /// and has not started is returned, with the reports that waited to be taken. A query is
+    /// either returned here, never to be sent, or it had started, and may execute.
+    ///
+    /// Does not wait for the task of the sender, nor for the link. Everything else that was
+    /// handed over is sent as before.
+    pub(crate) fn stop_requests(&self) -> Vec<Undelivered> {
+        let (mut undelivered, waiting) = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.stopped = true;
+            self.requests_stopped.store(true, Ordering::Release);
+            (
+                self.take_undelivered(),
+                std::mem::take(&mut requests.waiting),
+            )
+        };
+        self.counters
+            .queries_undelivered
+            .fetch_add(waiting.len(), Ordering::Relaxed);
+        undelivered.extend(waiting.into_iter().map(|(_, (rid, branch))| Undelivered {
+            rid,
+            reason: UndeliveredReason::NotDelivered,
+            branch,
+        }));
+        // The task frees what it holds of them.
+        self.wake.notify_one();
+        undelivered
     }
 
     /// Starts an orderly close: nothing more is admitted; the task sends what was admitted and
@@ -856,6 +949,39 @@ impl Sender {
             self.state.store(CLOSED, Ordering::Release);
         }
         self.wake.notify_one();
+    }
+
+    /// The task is about to start a query: `write` puts its first bytes into the batch, and
+    /// says whether they fitted. It is called with the table of unstarted queries locked, for
+    /// the time of one copy into the batch: the query is started here or stopped there.
+    pub(super) fn start_request(&self, token: u64, write: impl FnOnce() -> bool) -> Start {
+        let mut requests = self.requests.lock().unwrap();
+        match requests.waiting.get(&token) {
+            None => Start::Stopped,
+            Some((_, Some(branch))) if branch.strong_count() == 0 => Start::Over,
+            Some(_) if write() => {
+                requests.waiting.remove(&token);
+                if requests.waiting.capacity() > 32
+                    && requests.waiting.len() < requests.waiting.capacity() / 4
+                {
+                    let keep = (requests.waiting.len() * 2).max(32);
+                    requests.waiting.shrink_to(keep);
+                }
+                Start::Started
+            }
+            Some(_) => Start::NoRoom,
+        }
+    }
+
+    /// The task gives up a query that has not started: it is reported as not sent, unless
+    /// [`Sender::stop_requests`] has taken and reported it.
+    pub(super) fn give_up_request(&self, token: u64, reason: UndeliveredReason) {
+        let mut requests = self.requests.lock().unwrap();
+        if let Some((rid, branch)) = requests.waiting.remove(&token) {
+            // With the table locked: a report is either among those that `stop_requests`
+            // returns, or made after it for a query that it did not see.
+            self.report_undelivered(rid, reason, branch);
+        }
     }
 
     /// Reports a query as not sent.

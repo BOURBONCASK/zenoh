@@ -34,6 +34,7 @@ use crate::{
         link::LinkUnicastWithOpenAck,
         transport_unicast_inner::{AddLinkResult, TransportStatus, TransportUnicastTrait},
         RequestLifetime, TransportConfigUnicast, TransportManagerBuilderUnicast, TransportUnicast,
+        Undelivered,
     },
     TransportManager, TransportPeerEventHandler,
 };
@@ -49,9 +50,16 @@ pub struct MockTransportUnicastInner {
     whatami: WhatAmI,
     on_schedule: Arc<dyn Fn(NetworkMessage) + Send + Sync>,
     request_lifetimes: Mutex<Vec<(RequestId, RequestLifetime)>>,
+    unstarted: Mutex<Vec<Undelivered>>,
 }
 
 impl MockTransportUnicastInner {
+    /// The queries that the transport says it took and did not start, when its queries are
+    /// stopped.
+    pub fn hold_unstarted(&self, unstarted: Vec<Undelivered>) {
+        *self.unstarted.lock().unwrap() = unstarted;
+    }
+
     /// The queries scheduled with the end of their routing branch, in order.
     pub fn request_lifetimes(&self) -> Vec<(RequestId, RequestLifetime)> {
         self.request_lifetimes.lock().unwrap().clone()
@@ -162,6 +170,10 @@ impl TransportUnicastTrait for MockTransportUnicastInner {
         self.schedule(msg)
     }
 
+    fn stop_requests(&self) -> Vec<Undelivered> {
+        std::mem::take(&mut *self.unstarted.lock().unwrap())
+    }
+
     async fn close(&self, _reason: u8) -> ZResult<()> {
         Ok(())
     }
@@ -197,6 +209,7 @@ pub fn mock_transport_unicast(
         whatami,
         on_schedule,
         request_lifetimes: Mutex::new(Vec::new()),
+        unstarted: Mutex::new(Vec::new()),
     });
     let erased: Arc<dyn TransportUnicastTrait> = inner.clone();
     let transport = TransportUnicast::from(&erased);

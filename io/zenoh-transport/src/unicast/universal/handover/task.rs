@@ -38,7 +38,7 @@ use zenoh_protocol::{
 };
 
 use super::{
-    encoded_len, loss_charge, Charge, Class, CloseReason, Entry, Item, PoolKind, Sender,
+    encoded_len, loss_charge, Charge, Class, CloseReason, Entry, Item, PoolKind, Sender, Start,
     UndeliveredReason, ENTRY_CHARGE, LOSS_CAPACITY, LOSS_CHARGE, REPLIES_DROPPED,
 };
 use crate::common::{
@@ -650,35 +650,69 @@ impl SenderTask {
                     break;
                 };
                 budget -= 1;
-                if entry.expiry.is_some_and(|expiry| expiry <= now) || query_is_over(&entry) {
-                    // Not started in time, or a query that nobody waits for any more. For a
-                    // query this is the last moment at which it can still be held back:
-                    // afterwards it may execute.
+                if entry.expiry.is_some_and(|expiry| expiry <= now) {
+                    // Not started in time. For a query this is the last moment at which it
+                    // can still be held back: afterwards it may execute.
                     self.sender.counters.expired.fetch_add(1, Ordering::Relaxed);
                     self.discard(entry, UndeliveredReason::Expired, 0, now)?;
                     continue;
                 }
                 forward_remaining_lifetime(&mut entry, now, self.sender.conf.default_query_timeout);
                 let new_frame = frame != Some((l, entry.reliability));
-                if self.write_frame(batch, &entry, new_frame) {
-                    frame = Some((l, entry.reliability));
-                    self.leaves(&entry);
-                    self.flight.push(entry);
-                    continue;
+                // A query starts with the table of unstarted queries locked: whoever stops
+                // the queries of this transport either finds it there or finds it started.
+                let token = entry.request.as_ref().map(|meta| meta.token);
+                let mut start = match token {
+                    Some(token) => self
+                        .sender
+                        .start_request(token, || self.write_frame(batch, &entry, new_frame)),
+                    None if self.write_frame(batch, &entry, new_frame) => Start::Started,
+                    None => Start::NoRoom,
+                };
+                if start == Start::NoRoom && batch.is_empty() {
+                    // Longer than a batch: it starts with its first fragment.
+                    start = match token {
+                        Some(token) => self.sender.start_request(token, || true),
+                        None => Start::Started,
+                    };
+                    if start == Start::Started {
+                        self.leaves(&entry);
+                        let len = entry.bytes.len();
+                        let offset = entry.skip;
+                        let bytes = ZBuf::from(std::mem::take(&mut entry.bytes));
+                        self.lanes[l].emitting = Some(Emission {
+                            entry,
+                            bytes,
+                            len,
+                            offset,
+                        });
+                        continue;
+                    }
                 }
-                if batch.is_empty() {
-                    // Longer than a batch.
-                    self.leaves(&entry);
-                    let len = entry.bytes.len();
-                    let offset = entry.skip;
-                    let bytes = ZBuf::from(std::mem::take(&mut entry.bytes));
-                    self.lanes[l].emitting = Some(Emission {
-                        entry,
-                        bytes,
-                        len,
-                        offset,
-                    });
-                    continue;
+                match start {
+                    Start::Started => {
+                        frame = Some((l, entry.reliability));
+                        self.leaves(&entry);
+                        self.flight.push(entry);
+                        continue;
+                    }
+                    Start::Stopped => {
+                        // Reported by whoever stopped the queries.
+                        self.sender
+                            .counters
+                            .discarded_at_close
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.discard(entry, UndeliveredReason::NotDelivered, 0, now)?;
+                        continue;
+                    }
+                    Start::Over => {
+                        // The one who asked has its final: what this query would bring back
+                        // would be dropped.
+                        self.sender.counters.expired.fetch_add(1, Ordering::Relaxed);
+                        self.discard(entry, UndeliveredReason::Expired, 0, now)?;
+                        continue;
+                    }
+                    Start::NoRoom => {}
                 }
                 // It goes into the next batch. Nothing of a lower priority overtakes it.
                 let lane = &mut self.lanes[l];
@@ -833,11 +867,11 @@ impl SenderTask {
         let mut result = Ok(());
         self.leaves(&entry);
         match (entry.class, entry.rid) {
-            (Class::Request, Some(rid)) => self.sender.report_undelivered(
-                rid,
-                reason,
-                entry.request.take().and_then(|meta| meta.branch),
-            ),
+            (Class::Request, _) => {
+                if let Some(meta) = entry.request.take() {
+                    self.sender.give_up_request(meta.token, reason);
+                }
+            }
             (Class::Reply, Some(rid)) if reason == UndeliveredReason::Expired => {
                 self.sender
                     .counters
@@ -948,12 +982,9 @@ impl SenderTask {
             .counters
             .discarded_at_close
             .fetch_add(1, Ordering::Relaxed);
-        if let (Class::Request, Some(rid)) = (entry.class, entry.rid) {
-            self.sender.report_undelivered(
-                rid,
-                UndeliveredReason::NotDelivered,
-                entry.request.take().and_then(|meta| meta.branch),
-            );
+        if let Some(meta) = entry.request.take() {
+            self.sender
+                .give_up_request(meta.token, UndeliveredReason::NotDelivered);
         }
         self.sender.forget(&entry);
     }
@@ -985,16 +1016,6 @@ fn encoded_reply_key(bytes: &[u8]) -> Option<&str> {
     let len: usize = Zenoh080Bounded::<ExprLen>::new().read(&mut reader).ok()?;
     let suffix = std::str::from_utf8(reader.get(..len)?).ok()?;
     (scope == 0 && !suffix.is_empty()).then_some(suffix)
-}
-
-/// True for a query every branch of which has ended: the one who asked has its final, and what
-/// this query would bring back would be dropped.
-fn query_is_over(entry: &Entry) -> bool {
-    entry
-        .request
-        .as_ref()
-        .and_then(|meta| meta.branch.as_ref())
-        .is_some_and(|branch| branch.strong_count() == 0)
 }
 
 /// The timeout that a query carries when it is started at `now`: what is left of its routing

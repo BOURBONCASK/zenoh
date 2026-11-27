@@ -472,6 +472,76 @@ async fn a_transport_closed_by_its_peer_reports_unsent_queries_before_closed() {
     let _ = tokio::time::timeout(TIMEOUT, pair.connector.close()).await;
 }
 
+// The handler of a transport that is still running stops its queries before it ends their
+// branches: the call returns at once with the queries that the stalled link did not start,
+// they are never sent, and the transport goes on with everything else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_queries_are_returned_and_never_sent() {
+    let pair = pair(
+        HandoverLinkConf {
+            data_bytes: 16 * 1024 * 1024,
+            ..rule()
+        },
+        LONG,
+    )
+    .await;
+    assert!(pair.schedule(put(Priority::Data, CongestionControl::Block, 0, 64)));
+    pair.received.wait("the link works", |e| e.len() == 1).await;
+    pair.proxy.stall();
+    pair.fill_until_stuck(Priority::Data, 1, 60_000).await;
+    let lifetime = RequestLifetime {
+        expiry: Instant::now() + LONG,
+        branch: None,
+    };
+    for rid in [7, 8] {
+        let mut request = query(rid, Priority::RealTime);
+        assert!(pair
+            .transport
+            .schedule_request(request.as_mut(), &lifetime)
+            .unwrap());
+    }
+
+    let mut stopped: Vec<_> = pair
+        .transport
+        .stop_requests()
+        .unwrap()
+        .into_iter()
+        .map(|u| (u.rid, u.reason))
+        .collect();
+    stopped.sort_by_key(|(rid, _)| *rid);
+    assert_eq!(
+        stopped,
+        [
+            (7, UndeliveredReason::NotDelivered),
+            (8, UndeliveredReason::NotDelivered)
+        ]
+    );
+    // A query scheduled now is not taken.
+    let mut request = query(9, Priority::RealTime);
+    assert!(!pair
+        .transport
+        .schedule_request(request.as_mut(), &lifetime)
+        .unwrap());
+
+    // The link forwards again: what was scheduled arrives, the queries do not, and the
+    // handler was told nothing: whoever stopped the queries has them.
+    pair.proxy.open();
+    assert!(pair.schedule(put(Priority::RealTime, CongestionControl::Block, 99, 64)));
+    pair.received
+        .wait("the link works again", |e| {
+            e.contains(&Event::Put(Priority::RealTime, 99))
+        })
+        .await;
+    assert!(!pair
+        .received
+        .all()
+        .iter()
+        .any(|e| matches!(e, Event::Request(_))));
+    assert_eq!(pair.told.all(), []);
+    assert_eq!(pair.connector.get_transports_unicast().await.len(), 1);
+    pair.close().await;
+}
+
 // A query that is not started before the end of its routing branch, or within the age limit
 // of the link, is never sent: its handler is told, the transport stays, and the peer does not
 // see it when the link forwards again.

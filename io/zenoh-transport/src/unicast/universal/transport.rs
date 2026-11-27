@@ -670,6 +670,13 @@ impl TransportUnicastTrait for TransportUnicastUniversal {
         self.internal_schedule(msg, Some(lifetime))
     }
 
+    fn stop_requests(&self) -> Vec<crate::unicast::Undelivered> {
+        self.handover
+            .get()
+            .map(|sender| sender.stop_requests())
+            .unwrap_or_default()
+    }
+
     fn handover_status(&self) -> Option<HandoverStatus> {
         TransportUnicastUniversal::handover_status(self)
     }

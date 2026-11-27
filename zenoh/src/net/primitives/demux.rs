@@ -235,6 +235,16 @@ impl TransportPeerEventHandler for DeMux {
     fn del_link(&self, _link: Link) {}
 
     fn closed(&self) {
+        // Closing the face ends its pending queries with a plain final. The queries that the
+        // transport of the face took and did not start end with their error reply instead:
+        // from here on the transport starts none, those that it had not started are taken
+        // out of the pending queries, and only then is the face closed. The order holds for
+        // whoever closes the face, also while its transport is still running.
+        if let Some(Ok(unstarted)) = self.transport.as_ref().map(|t| t.stop_requests()) {
+            if !unstarted.is_empty() {
+                self.handle_undelivered(unstarted);
+            }
+        }
         self.face.send_close();
     }
 

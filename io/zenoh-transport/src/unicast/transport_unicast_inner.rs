@@ -109,6 +109,13 @@ pub(crate) trait TransportUnicastTrait: Send + Sync {
         self.schedule(msg)
     }
 
+    /// Stops the queries of the transport and returns those that it took and did not start
+    /// (see [`TransportUnicast::stop_requests`](crate::unicast::TransportUnicast)). A
+    /// transport that does not own its messages has none.
+    fn stop_requests(&self) -> Vec<crate::unicast::Undelivered> {
+        Vec::new()
+    }
+
     /// What the owned sender of the transport holds and has done. `None` when no hand-over
     /// rule selects the link of the transport.
     fn handover_status(&self) -> Option<crate::unicast::HandoverStatus> {
