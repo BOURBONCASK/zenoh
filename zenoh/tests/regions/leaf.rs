@@ -859,7 +859,16 @@ async fn test_regions_leaf_uplink_shows_no_refused_remote_to_transport_observers
     // several attempts: the retry period is at most 400 ms
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(uplink_state(&bridge).await["state"], "disconnected");
-    assert!(north_remotes(&bridge, &[&stranger]).await.is_empty());
+    // An attempt is among the transports of the bridge from its registration to its refusal,
+    // a fraction of a millisecond in each period: what is refused does not stay there.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+    while !north_remotes(&bridge, &[&stranger]).await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the refused remote stays among the transports of the bridge"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     let cloud = cloud_on("1eafa002", ports.1).await;
     let deadline = tokio::time::Instant::now() + TIMEOUT;
@@ -1523,10 +1532,19 @@ async fn the_old_north_remote_leaves_nothing_behind(zid_prefix: &str, late: Late
         "{late:?}: a token of the old owner is alive south: {late_token:?}"
     );
     assert_eq!(tokens_of(&owner_zid), [SampleKind::Put, SampleKind::Delete]);
-    let alive_now = ztimeout!(observer.liveliness().get("r1/alive/**")).unwrap();
+    // The observer is a client session that knows the tokens itself, from its subscriber. It
+    // answers its own liveliness query with them, and sends that answer once its tables are
+    // released: the end of the query, which its router sends, can come first, and the query
+    // then ends with no token at all. Such an answer says nothing: the query is made again.
     let mut alive_keys = vec![];
-    while let Ok(reply) = alive_now.recv_async().await {
-        alive_keys.push(reply.result().unwrap().key_expr().to_string());
+    for _ in 0..10 {
+        let alive_now = ztimeout!(observer.liveliness().get("r1/alive/**")).unwrap();
+        while let Ok(reply) = alive_now.recv_async().await {
+            alive_keys.push(reply.result().unwrap().key_expr().to_string());
+        }
+        if !alive_keys.is_empty() {
+            break;
+        }
     }
     assert_eq!(alive_keys, [format!("r1/alive/{other_zid}")], "{late:?}");
     assert!(
