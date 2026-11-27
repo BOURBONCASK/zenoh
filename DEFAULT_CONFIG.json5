@@ -390,7 +390,12 @@
   /// and what that remote still sends on its old transport is dropped: declarations, interests,
   /// publications, queries and replies alike. A message of the previous remote that is being
   /// routed at that moment is routed to its end first; the take-over waits for that one
-  /// message, not for the transport.
+  /// message, not for the transport. That wait has no deadline of its own: it lasts as long
+  /// as the routing of that message, towards a south link that is congested or a callback of
+  /// a local session that is slow. The node has no north remote meanwhile, and goes on with
+  /// its south traffic. If the wait outlasts `transport/unicast/open_timeout`, the transport
+  /// of the new remote is closed when the wait ends (warning log) and the endpoints that lead
+  /// north are dialed again.
   ///
   /// Limits of a leaf uplink:
   ///   - One north remote at a time, with one link: the hand-over is defined, and tested, for
