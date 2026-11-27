@@ -1112,6 +1112,16 @@ struct RobotOfTwoClouds {
 
 #[cfg(all(feature = "unstable", feature = "test"))]
 async fn robot_of_two_clouds(zid_prefix: &str, ports: (u16, u16)) -> RobotOfTwoClouds {
+    robot_of_two_clouds_with(zid_prefix, ports, |bridge| bridge).await
+}
+
+/// The same, with a bridge whose configuration is completed by `configure`.
+#[cfg(all(feature = "unstable", feature = "test"))]
+async fn robot_of_two_clouds_with(
+    zid_prefix: &str,
+    ports: (u16, u16),
+    configure: impl FnOnce(Node) -> Node,
+) -> RobotOfTwoClouds {
     let zid = |n: u8| format!("{zid_prefix}{n:02x}");
     let south_ep = format!(
         "unixsock-stream/{}",
@@ -1127,18 +1137,20 @@ async fn robot_of_two_clouds(zid_prefix: &str, ports: (u16, u16)) -> RobotOfTwoC
         format!("tcp/127.0.0.1:{}", ports.1),
     ];
     let south = ztimeout!(Node::new(Router, &zid(3)).listen(&south_ep).open());
-    let bridge = ztimeout!(Node::new(Router, &zid(2))
-        .region("bridge")
-        .endpoints(
-            "tcp/127.0.0.1:0",
-            &[&south_ep, &endpoints[0], &endpoints[1]]
-        )
-        .gateway(bridge_gateway(&zid(3), "tcp"))
-        .insert(
-            "connect/retry",
-            r#"{ period_init_ms: 100, period_max_ms: 400, period_increase_factor: 2 }"#
-        )
-        .open());
+    let bridge = ztimeout!(configure(
+        Node::new(Router, &zid(2))
+            .region("bridge")
+            .endpoints(
+                "tcp/127.0.0.1:0",
+                &[&south_ep, &endpoints[0], &endpoints[1]]
+            )
+            .gateway(bridge_gateway(&zid(3), "tcp"))
+            .insert(
+                "connect/retry",
+                r#"{ period_init_ms: 100, period_max_ms: 400, period_increase_factor: 2 }"#
+            )
+    )
+    .open());
     let app = ztimeout!(Node::new(Client, &zid(5)).connect(&[&south_ep]).open());
     let x5 = ztimeout!(Node::new(Client, &zid(6)).connect(&[loc!(bridge)]).open());
     RobotOfTwoClouds {
@@ -1259,6 +1271,12 @@ async fn the_old_north_remote_leaves_nothing_behind(zid_prefix: &str, late: Late
     let to_late_sub = ztimeout!(observer.declare_publisher("r1/late/sub")).unwrap();
     let to_late_srv = ztimeout!(observer.declare_querier("r1/late/srv")).unwrap();
     let to_tele = ztimeout!(observer.declare_publisher("r1/tele")).unwrap();
+    // the traffic of the robot itself, from the application to the client session of the bridge
+    let local = ztimeout!(robot
+        .x5
+        .declare_subscriber("r1/local")
+        .with(unbounded_sink()))
+    .unwrap();
     // what the robot listens to and offers, two hops south of the uplink
     let control = ztimeout!(app.declare_subscriber("*/control").with(unbounded_sink())).unwrap();
     let (asked, late_queries) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -1334,6 +1352,7 @@ async fn the_old_north_remote_leaves_nothing_behind(zid_prefix: &str, late: Late
     let late_publications = || control.count_by(|s| text(s) == "late");
 
     // the flows with the owner, from two hops south
+    delivered(app, "r1/local", &local).await;
     delivered(app, "r1/tele", owner_tele).await;
     delivered(&owner, "r1/control", &control).await;
     let deadline = tokio::time::Instant::now() + TIMEOUT;
@@ -1440,7 +1459,23 @@ async fn the_old_north_remote_leaves_nothing_behind(zid_prefix: &str, late: Late
             // a message of the old owner is inside routing: what it sends south and what the
             // retirement of its face sends south must not be swapped. Time for a retirement
             // that does not wait for it.
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            let waiting_since = tokio::time::Instant::now();
+            // The take-over waits for that message, and the bridge serves the robot meanwhile:
+            // the thread that admits the new owner is the only worker of the runtime that
+            // also reads the links the bridge has opened, the one with the south router
+            // among them, and that runs the timers of routing. It must not stop there.
+            let before = local.count_by(|_| true);
+            let deadline = waiting_since + Duration::from_secs(3);
+            while local.count_by(|_| true) == before {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{late:?}: the bridge does not route the traffic of the robot while the \
+                     take-over waits for a message of the old owner"
+                );
+                ztimeout!(app.put("r1/local", "during the take-over")).unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep_until(waiting_since + Duration::from_millis(500)).await;
         }
     }
     assert!(hold.holding(), "{late:?}: the message is no longer stopped");
@@ -1577,6 +1612,150 @@ async fn test_regions_leaf_uplink_withdraws_a_subscriber_of_the_old_north_remote
 {
     the_old_north_remote_leaves_nothing_behind("1eaf98", Late::Subscriber, Caught::InsideRouting)
         .await;
+}
+
+/// A take-over that waits for a message of the old owner for longer than the open timeout of
+/// the bridge. The transport of the new owner was opened under that timeout and its handler
+/// returns after it: its initialisation is abandoned. It must not be left as it is then,
+/// admitted, sending its keep-alives and reading nothing: the leaf would keep a north remote
+/// whose answers it never reads, and dial no other. The transport is closed, the endpoints are
+/// dialed again, and the leaf ends with a north remote that answers.
+#[cfg(all(feature = "unstable", feature = "test"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_regions_leaf_uplink_recovers_from_a_take_over_that_outlasts_the_open_timeout() {
+    use zenoh::qos::CongestionControl;
+    use zenoh_transport::unicast::test_helpers::{fail_pushes, hold_egress};
+
+    const OPEN_TIMEOUT: Duration = Duration::from_millis(1000);
+    const QUERY: Duration = Duration::from_millis(300);
+
+    zenoh::init_log_from_env_or("error");
+    let zid_prefix = "1eaf99";
+    let ports = two_free_ports();
+    let robot = robot_of_two_clouds_with(zid_prefix, ports, |bridge| {
+        bridge.insert(
+            "transport/unicast/open_timeout",
+            &OPEN_TIMEOUT.as_millis().to_string(),
+        )
+    })
+    .await;
+    let (bridge, app, x5) = (&robot.bridge, &robot.app, &robot.x5);
+    let (bridge_zid, x5_zid) = (bridge.zid().to_string(), x5.zid().to_string());
+    let control = ztimeout!(app.declare_subscriber("*/control").with(unbounded_sink())).unwrap();
+    // the client session of the bridge is told of the tokens of the cloud
+    let _alive = ztimeout!(x5
+        .liveliness()
+        .declare_subscriber("r1/alive/**")
+        .with(unbounded_sink()))
+    .unwrap();
+
+    let zids = (format!("{zid_prefix}0a"), format!("{zid_prefix}0b"));
+    let clouds = tokio::join!(cloud_on(&zids.0, ports.0), cloud_on(&zids.1, ports.1));
+    let clouds = [clouds.0, clouds.1];
+    // each cloud router has a token, a subscriber and a queryable that names it
+    let mut declarations: Vec<Box<dyn std::any::Any>> = vec![];
+    let mut teles = vec![];
+    for cloud in &clouds {
+        let zid = cloud.zid().to_string();
+        declarations.push(Box::new(
+            ztimeout!(cloud.liveliness().declare_token(format!("r1/alive/{zid}"))).unwrap(),
+        ));
+        teles.push(ztimeout!(cloud.declare_subscriber("r1/tele").with(unbounded_sink())).unwrap());
+        declarations.push(Box::new(
+            ztimeout!(cloud
+                .declare_queryable("r1/cloud/srv")
+                .callback(move |query| {
+                    query.reply("r1/cloud/srv", zid.as_str()).wait().unwrap();
+                }))
+            .unwrap(),
+        ));
+    }
+    // The north remote of the bridge, once it serves the robot: the bridge says it is
+    // connected to it with its interest answered, and its token, its subscriber and its
+    // queryable are seen from the sessions of the robot.
+    let serving = || async {
+        let uplink = uplink_state(bridge).await;
+        let remote = uplink["remote"].as_str()?;
+        let cloud = clouds.iter().position(|c| c.zid().to_string() == remote)?;
+        let alive = ztimeout!(x5.liveliness().get("r1/alive/**")).unwrap();
+        let mut alive_keys = vec![];
+        while let Ok(reply) = alive.recv_async().await {
+            // a north remote that does not answer makes this query end by its timeout
+            if let Ok(token) = reply.result() {
+                alive_keys.push(token.key_expr().to_string());
+            }
+        }
+        (uplink["state"] == "connected"
+            && uplink["interests"][0]["state"] == "finalized"
+            && alive_keys.contains(&format!("r1/alive/{remote}"))
+            && replies_within(app, "r1/cloud/srv", QUERY).await == [remote])
+        .then_some(cloud)
+    };
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let owner = loop {
+        if let Some(owner) = serving().await {
+            break owner;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no north remote");
+        tokio::time::sleep(SLEEP).await;
+    };
+    let (owner_zid, other_zid) = (
+        clouds[owner].zid().to_string(),
+        clouds[1 - owner].zid().to_string(),
+    );
+    delivered(app, "r1/tele", &teles[owner]).await;
+    delivered(&clouds[owner], "r1/control", &control).await;
+
+    // a declaration of the owner is stopped inside routing, on its way to the client session
+    let hold = hold_egress(
+        bridge_zid.parse().unwrap(),
+        x5_zid.parse().unwrap(),
+        |msg| Late::Token.is(msg),
+    );
+    declarations.push(Box::new(
+        ztimeout!(clouds[owner].liveliness().declare_token("*/alive/late")).unwrap(),
+    ));
+    eventually("the last message of the owner is stopped", || {
+        hold.holding()
+    })
+    .await;
+
+    // the bridge gives up on the owner, and the other cloud router is given the north region
+    {
+        let _failing = fail_pushes(bridge_zid.parse().unwrap(), owner_zid.parse().unwrap());
+        ztimeout!(bridge
+            .put("r1/tele", "the one that is not enqueued")
+            .congestion_control(CongestionControl::Block))
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while north_remote_of(bridge).await.as_ref() != Some(&other_zid) {
+            assert!(tokio::time::Instant::now() < deadline, "no take-over");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    // its take-over waits for the message that is stopped, for longer than the open timeout
+    tokio::time::sleep(OPEN_TIMEOUT + Duration::from_millis(500)).await;
+    assert!(hold.holding(), "the message is no longer stopped");
+    hold.release();
+
+    // The bridge ends with a north remote that serves the robot: the other cloud router, or
+    // the first one again, whichever endpoint is dialed first once the abandoned transport
+    // is closed.
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let remote = loop {
+        if let Some(remote) = serving().await {
+            break remote;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the leaf is left without a north remote that answers: {:?}",
+            uplink_state(bridge).await
+        );
+        tokio::time::sleep(SLEEP).await;
+    };
+    delivered(app, "r1/tele", &teles[remote]).await;
+    delivered(&clouds[remote], "r1/control", &control).await;
+    drop(declarations);
 }
 
 // ---------------------------------------------------------------------------------------------
