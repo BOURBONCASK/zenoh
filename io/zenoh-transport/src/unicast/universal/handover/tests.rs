@@ -384,7 +384,11 @@ fn sequence_numbers_go_around_their_range_in_every_priority() {
     for i in 0..range + 16 {
         for priority in priorities {
             // Now and then a message of several fragments, each with its own number.
-            let size = if i % 16 == 3 { 3 * MTU as usize + i } else { 8 + i };
+            let size = if i % 16 == 3 {
+                3 * MTU as usize + i
+            } else {
+                8 + i
+            };
             rig.admit(&put(priority, size), 0).unwrap();
             expected.push((priority, size));
         }

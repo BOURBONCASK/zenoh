@@ -1049,7 +1049,11 @@ pub(super) fn remaining_lifetime(
 /// that is not the timeout it came with, its head is written again in front of its unchanged
 /// body: decoded from its own bytes, given the new timeout, and encoded by the codec into the
 /// room that the entry keeps for it.
-pub(super) fn forward_remaining_lifetime(entry: &mut Entry, now: Instant, default_timeout: Duration) {
+pub(super) fn forward_remaining_lifetime(
+    entry: &mut Entry,
+    now: Instant,
+    default_timeout: Duration,
+) {
     let Some(meta) = entry.request.as_ref() else {
         return;
     };

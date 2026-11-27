@@ -41,7 +41,9 @@ use zenoh_buffers::writer::{DidntWrite, HasWriter, Writer};
 use zenoh_codec::{WCodec, Zenoh080};
 use zenoh_protocol::{
     core::{ExprId, Priority, Reliability},
-    network::{DeclareBody, Mapping, NetworkBodyRef, NetworkMessageExt, NetworkMessageRef, RequestId},
+    network::{
+        DeclareBody, Mapping, NetworkBodyRef, NetworkMessageExt, NetworkMessageRef, RequestId,
+    },
 };
 
 use crate::common::{batch::BatchConfig, priority::TransportPriorityTx};

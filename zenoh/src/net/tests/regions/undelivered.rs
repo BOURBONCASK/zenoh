@@ -443,7 +443,11 @@ fn a_running_timeout_does_not_end_the_next_query_of_its_request_id() {
 
     // The second query is still pending, and has received nothing: one error reply and one
     // final in all, both for the first query.
-    assert_eq!(s.pending(0), 1, "the timeout ended the query that reused its id");
+    assert_eq!(
+        s.pending(0),
+        1,
+        "the timeout ended the query that reused its id"
+    );
     assert_eq!(s.asker_saw(), (vec!["Timeout".to_string()], 1));
     let finals = s.asker.recorder().response_finals();
     assert_eq!(finals.iter().map(|f| f.rid).collect::<Vec<_>>(), [1]);
@@ -498,15 +502,11 @@ fn a_face_that_closes_claims_what_its_transport_did_not_start() {
 
     // What the old transport reports late, with the ids and the handles of the branches on
     // the other face, finds nothing on its own face and ends nothing on the other.
-    s.owners[0]
-        .demux
-        .as_ref()
-        .unwrap()
-        .handle_undelivered(vec![
-            not_delivered(&unstarted[0]),
-            not_delivered(&unstarted[1]),
-            not_delivered(&started[1]),
-        ]);
+    s.owners[0].demux.as_ref().unwrap().handle_undelivered(vec![
+        not_delivered(&unstarted[0]),
+        not_delivered(&unstarted[1]),
+        not_delivered(&started[1]),
+    ]);
     assert_eq!(s.pending(1), 2);
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(s.asker_saw(), (vec![QUERY_NOT_DELIVERED.to_string()], 0));
