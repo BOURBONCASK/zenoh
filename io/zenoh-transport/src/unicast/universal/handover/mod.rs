@@ -793,7 +793,7 @@ impl Sender {
 
     /// The second half of [`Sender::admit`]: hands over, unless the transport was sealed or
     /// closed meanwhile; then the reservation is given back here.
-    pub(crate) fn commit(&self, mut prepared: Prepared) -> Result<(), Refusal> {
+    pub(crate) fn commit(&self, mut prepared: Prepared<'_>) -> Result<(), Refusal> {
         {
             let mut intake = self.intake.lock().unwrap();
             if intake.state == OPEN {
@@ -929,7 +929,6 @@ impl Sender {
                 .is_ok()
     }
 
-    /// The queries that were not sent since the last call (bounded).
     /// Gives the reports of unsent queries to `handler`. Whoever stops the queries of this
     /// sender meanwhile waits until `handler` returns.
     pub(crate) fn deliver_undelivered(&self, handler: impl FnOnce(Vec<Undelivered>)) {
@@ -940,6 +939,7 @@ impl Sender {
         }
     }
 
+    /// The queries that were not sent since the last call (bounded).
     pub(crate) fn take_undelivered(&self) -> Vec<Undelivered> {
         // With their room: nothing is kept for reports that have been taken.
         std::mem::take(&mut *self.undelivered.lock().unwrap()).into()
@@ -984,21 +984,26 @@ impl Sender {
     /// the time of one copy into the batch: the query is started here or stopped there.
     pub(super) fn start_request(&self, token: u64, write: impl FnOnce() -> bool) -> Start {
         let mut requests = self.requests.lock().unwrap();
-        match requests.waiting.get(&token) {
-            None => Start::Stopped,
-            Some((_, Some(branch))) if branch.strong_count() == 0 => Start::Over,
-            Some(_) if write() => {
-                requests.waiting.remove(&token);
-                if requests.waiting.capacity() > 32
-                    && requests.waiting.len() < requests.waiting.capacity() / 4
-                {
-                    let keep = (requests.waiting.len() * 2).max(32);
-                    requests.waiting.shrink_to(keep);
-                }
-                Start::Started
-            }
-            Some(_) => Start::NoRoom,
+        let over = match requests.waiting.get(&token) {
+            None => return Start::Stopped,
+            Some((_, branch)) => branch
+                .as_ref()
+                .is_some_and(|branch| branch.strong_count() == 0),
+        };
+        if over {
+            return Start::Over;
         }
+        if !write() {
+            return Start::NoRoom;
+        }
+        requests.waiting.remove(&token);
+        if requests.waiting.capacity() > 32
+            && requests.waiting.len() < requests.waiting.capacity() / 4
+        {
+            let keep = (requests.waiting.len() * 2).max(32);
+            requests.waiting.shrink_to(keep);
+        }
+        Start::Started
     }
 
     /// The task gives up a query that has not started: it is reported as not sent, unless
