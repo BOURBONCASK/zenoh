@@ -467,33 +467,57 @@ fn a_timeout_after_the_final_sends_nothing() {
 
 // A face that is closed while its transport holds queries that it did not start: closing the
 // face stops the queries of the transport, takes their branches and only then ends the pending
-// queries of the face. The one who asked gets the error reply that names congestion and one
-// final; a query that the transport had started ends with the plain final of the close.
+// queries of the face. The one who asked gets the error reply that names congestion, where a
+// query that the transport had started ends like any query of a closed face.
+//
+// The face of another transport has branches with the same request ids. A report that the
+// old transport makes afterwards, whatever it names, ends nothing there.
 #[test]
 fn a_face_that_closes_claims_what_its_transport_did_not_start() {
-    let s = setup(1);
-    let unstarted = s.ask(1, None).remove(0);
-    let _started = s.ask(2, None).remove(0);
-    assert_eq!(s.pending(0), 2);
-    // The transport is still running, with the first query in its queue.
+    let s = setup(2);
+    // Two queries, each for both owners: a branch on each face, numbered alike.
+    let unstarted = s.ask(1, None);
+    let started = s.ask(2, None);
+    assert_eq!(unstarted[0].0, unstarted[1].0, "the faces number alike");
+    assert_eq!((s.pending(0), s.pending(1)), (2, 2));
+    // The transport of the first owner is still running, with the first query in its queue.
     s.owners[0]
         .transport()
-        .hold_unstarted(vec![not_delivered(&unstarted)]);
+        .hold_unstarted(vec![not_delivered(&unstarted[0])]);
     s.owners[0].demux.as_ref().unwrap().closed();
-    assert_eq!(s.pending(0), 0);
-    // The error reply and its final are sent from a task.
+    assert_eq!((s.pending(0), s.pending(1)), (0, 2));
+    // The error reply is sent from a task. No query has ended: each has a branch left.
     let start = Instant::now();
-    while s.asker_saw().1 < 2 {
-        assert!(start.elapsed() < Duration::from_secs(30), "no final");
+    while s.asker_saw().0.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no error reply");
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(s.asker_saw(), (vec![QUERY_NOT_DELIVERED.to_string()], 2));
+    assert_eq!(s.asker_saw(), (vec![QUERY_NOT_DELIVERED.to_string()], 0));
     assert_eq!(s.asker_saw_keys(), [(0, KEY.to_string())]);
-    // The error reply is the answer to the first query, and comes before its final.
-    let asker = s.asker.recorder();
-    let error = asker.responses().remove(0);
-    assert_eq!(error.rid, 1);
-    asker.with_messages(|messages| {
+    assert_eq!(s.asker.recorder().responses()[0].rid, 1);
+
+    // What the old transport reports late, with the ids and the handles of the branches on
+    // the other face, finds nothing on its own face and ends nothing on the other.
+    s.owners[0]
+        .demux
+        .as_ref()
+        .unwrap()
+        .handle_undelivered(vec![
+            not_delivered(&unstarted[0]),
+            not_delivered(&unstarted[1]),
+            not_delivered(&started[1]),
+        ]);
+    assert_eq!(s.pending(1), 2);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(s.asker_saw(), (vec![QUERY_NOT_DELIVERED.to_string()], 0));
+
+    // The other owner ends its branches: each query ends once, and the error reply of the
+    // first came before its final.
+    s.final_from(1, unstarted[1].0);
+    s.final_from(1, started[1].0);
+    assert_eq!(s.pending(1), 0);
+    assert_eq!(s.asker_saw(), (vec![QUERY_NOT_DELIVERED.to_string()], 2));
+    s.asker.recorder().with_messages(|messages| {
         let position = |wanted: &dyn Fn(&super::Message) -> bool| {
             messages.iter().position(|m| wanted(m)).expect("delivered")
         };
@@ -501,6 +525,4 @@ fn a_face_that_closes_claims_what_its_transport_did_not_start() {
         let last = position(&|m| matches!(m, super::Message::ResponseFinal(f) if f.rid == 1));
         assert!(error < last, "the final came before the error reply");
     });
-    // A late report of the old transport finds nothing.
-    assert!(s.claim(0, vec![not_delivered(&unstarted)]).is_empty());
 }
