@@ -27,7 +27,7 @@
 //!   transport to complete, however long that takes. The caller closes the face of the previous
 //!   owner before it creates the new one.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock, RwLockReadGuard};
 
 use tokio::sync::Notify;
 use zenoh_protocol::core::ZenohIdProto;
@@ -180,16 +180,211 @@ impl<S> NorthAdmission<S> {
     }
 }
 
+/// Orders the routing of the messages of a remote with the closing of its routing face.
+///
+/// The face of the north remote of a leaf router is closed as soon as the next remote takes
+/// over, while the transport of the old one may still deliver messages:
+///
+/// + a message is routed with [`RoutingGate::enter`] held, to its end, with everything it sends
+///   to the other faces;
+/// + [`RoutingGate::close`] waits for the messages that are being routed, closes the face, and
+///   no message enters afterwards. What the closing of the face withdraws is then sent after
+///   what those messages declared, never before.
+///
+/// Both waits can be long (a message is routed towards a link that is congested, the closing
+/// waits for the tasks of the face), and both are made by threads that work for a runtime: the
+/// connector that admits the next remote runs on the only worker of the `net` runtime, the
+/// messages on the workers of the `rx` runtime. A worker that waited here as it is would stop
+/// everything else its runtime does: its tasks, among them those the closing of a face waits
+/// for, its timers, and the reads of every link that was opened from that runtime. The waits
+/// are therefore made as blocking sections of the runtime ([`blocking`]), which gives the
+/// other tasks of the worker to another thread meanwhile.
+pub(crate) struct RoutingGate {
+    /// Whether the face was closed. Locked for reading while a message is routed, for writing
+    /// while the face is being closed.
+    closed: RwLock<bool>,
+}
+
+/// A message is being routed: the face is not closed before this is dropped.
+pub(crate) struct Routing<'a> {
+    _open: RwLockReadGuard<'a, bool>,
+}
+
+impl Default for RoutingGate {
+    fn default() -> Self {
+        Self {
+            closed: RwLock::new(false),
+        }
+    }
+}
+
+impl RoutingGate {
+    /// To be held while a message is routed. `None` if the face is closed: the message must be
+    /// dropped. Waits for a closing that is in progress, and then returns `None`.
+    pub(crate) fn enter(&self) -> Option<Routing<'_>> {
+        let closed = match self.closed.try_read() {
+            Ok(closed) => closed,
+            Err(_) => blocking(|| self.closed.read().unwrap()),
+        };
+        (!*closed).then_some(Routing { _open: closed })
+    }
+
+    /// Waits for the messages that are being routed, then runs `close`, once: a later call, or
+    /// one that waited for this one, runs nothing. Returns when the face is closed, whoever
+    /// closed it.
+    pub(crate) fn close(&self, close: impl FnOnce()) {
+        let mut closed = match self.closed.try_write() {
+            Ok(closed) => closed,
+            Err(_) => blocking(|| self.closed.write().unwrap()),
+        };
+        if !*closed {
+            close();
+            *closed = true;
+        }
+    }
+}
+
+/// Runs `wait`, which may block the calling thread for long. If that thread is a worker of a
+/// runtime, the runtime goes on meanwhile with another thread.
+fn blocking<T>(wait: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(wait)
+        }
+        _ => wait(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::{Arc, Barrier},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc, Barrier,
+        },
         time::Duration,
     };
 
     use zenoh_protocol::core::ZenohIdProto;
 
-    use super::NorthAdmission;
+    use super::{NorthAdmission, RoutingGate};
+
+    /// A runtime as constrained as the `net` runtime: one worker.
+    fn one_worker() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Whether `runtime` still runs a task and a timer, within 5 s.
+    fn still_runs(runtime: &tokio::runtime::Runtime) -> bool {
+        let (done, is_done) = mpsc::channel();
+        runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = done.send(());
+        });
+        is_done.recv_timeout(Duration::from_secs(5)).is_ok()
+    }
+
+    #[test]
+    fn a_message_is_routed_until_the_face_is_closed_and_not_after() {
+        let gate = RoutingGate::default();
+        assert!(gate.enter().is_some());
+        assert!(gate.enter().is_some());
+
+        let mut closings = 0;
+        gate.close(|| closings += 1);
+        gate.close(|| closings += 1);
+
+        assert_eq!(closings, 1);
+        assert!(gate.enter().is_none());
+    }
+
+    /// The closing waits for a message that is being routed, on the only worker of a runtime:
+    /// that runtime runs its other tasks and its timers meanwhile, and the face is closed
+    /// after the message, not before.
+    #[test]
+    fn a_closing_that_waits_for_a_message_does_not_stop_its_runtime() {
+        let runtime = one_worker();
+        let gate = Arc::new(RoutingGate::default());
+        let routed = Arc::new(AtomicBool::new(false));
+        let routing = gate.enter().unwrap();
+
+        let (asked, is_asked) = mpsc::channel();
+        let closing = runtime.spawn({
+            let (gate, routed) = (gate.clone(), routed.clone());
+            async move {
+                asked.send(()).unwrap();
+                let mut routed_before = false;
+                gate.close(|| routed_before = routed.load(Ordering::SeqCst));
+                routed_before
+            }
+        });
+        is_asked.recv_timeout(Duration::from_secs(5)).unwrap();
+        // time for the closing to wait
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!closing.is_finished());
+
+        assert!(
+            still_runs(&runtime),
+            "the closing stopped the runtime of the thread that asks for it"
+        );
+        assert!(!closing.is_finished());
+
+        routed.store(true, Ordering::SeqCst);
+        drop(routing);
+        let routed_before = runtime.block_on(closing).unwrap();
+        assert!(routed_before, "the face was closed before the message");
+        assert!(gate.enter().is_none());
+    }
+
+    /// A message that comes while the face is being closed waits on the only worker of a
+    /// runtime: that runtime goes on, and the message is dropped.
+    #[test]
+    fn a_message_that_waits_for_a_closing_does_not_stop_its_runtime() {
+        let runtime = one_worker();
+        let gate = Arc::new(RoutingGate::default());
+
+        // another thread closes the face, and takes its time
+        let (closing_started, is_closing) = mpsc::channel();
+        let (end_closing, closing_may_end) = mpsc::channel::<()>();
+        let closer = std::thread::spawn({
+            let gate = gate.clone();
+            move || {
+                gate.close(|| {
+                    closing_started.send(()).unwrap();
+                    closing_may_end.recv().unwrap();
+                })
+            }
+        });
+        is_closing.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (asked, is_asked) = mpsc::channel();
+        let message = runtime.spawn({
+            let gate = gate.clone();
+            async move {
+                asked.send(()).unwrap();
+                gate.enter().is_some()
+            }
+        });
+        is_asked.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!message.is_finished());
+
+        assert!(
+            still_runs(&runtime),
+            "the message stopped the runtime of the thread that carries it"
+        );
+
+        end_closing.send(()).unwrap();
+        closer.join().unwrap();
+        let routed = runtime.block_on(message).unwrap();
+        assert!(!routed, "a message was routed after the face was closed");
+    }
 
     fn zid(id: u8) -> ZenohIdProto {
         ZenohIdProto::try_from([id, 1]).unwrap()

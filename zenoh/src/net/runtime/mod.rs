@@ -1266,7 +1266,7 @@ impl TransportEventHandler for RuntimeTransportEventHandler {
                     runtime: runtime.clone(),
                     endpoints: std::sync::RwLock::new(HashSet::new()),
                     main_handler,
-                    main_handler_closed: std::sync::RwLock::new(false),
+                    routing: uplink::RoutingGate::default(),
                     transport,
                     north_ticket,
                     slave_handlers,
@@ -1318,10 +1318,9 @@ pub(super) struct RuntimeSession {
     pub(super) runtime: Runtime,
     pub(super) endpoints: std::sync::RwLock<HashSet<EndPoint>>,
     pub(super) main_handler: Arc<DeMux>,
-    /// Whether [`Self::main_handler`] was closed. Locked for writing while it is being closed.
-    /// Locked for reading while a message of the north remote of a leaf router is routed, see
-    /// [`RuntimeSession::handle_message`].
-    main_handler_closed: std::sync::RwLock<bool>,
+    /// Closes [`Self::main_handler`] once, and orders that with the routing of the messages
+    /// of the north remote of a leaf router, see [`RuntimeSession::handle_message`].
+    routing: uplink::RoutingGate,
     transport: TransportUnicast,
     /// The admission of this remote as the north remote of a leaf router, if it is.
     north_ticket: Option<uplink::NorthTicket>,
@@ -1337,12 +1336,12 @@ impl RuntimeSession {
     /// that is being routed, if there is one, and no message of it is routed afterwards (see
     /// [`RuntimeSession::handle_message`]). It does not wait for the read tasks of the
     /// transport, which may still hold a message they have not given to this handler.
+    ///
+    /// The calling thread may wait for long, and does not stop its runtime meanwhile (see
+    /// [`uplink::RoutingGate`]): the connector that admits the next remote and the tasks that
+    /// the closing of a face waits for share the only worker of the `net` runtime.
     fn close_main_handler(&self) {
-        let mut closed = self.main_handler_closed.write().unwrap();
-        if !*closed {
-            self.main_handler.closed();
-            *closed = true;
-        }
+        self.routing.close(|| self.main_handler.closed());
     }
 }
 
@@ -1357,20 +1356,19 @@ impl TransportPeerEventHandler for RuntimeSession {
         // is scheduled again. Such a message is dropped, whatever it is: a declaration would
         // never be withdrawn, since the face is closed only once.
         //
-        // The message is routed with the lock held for reading, and the face is closed with it
-        // held for writing. A flag tested before routing would not do: the face could be closed
-        // between the test and the routing. And a message that is being routed when the next
-        // remote takes over is routed to its end first, with everything it sends to the other
-        // faces: what the closing of the face withdraws is then sent after what the message
-        // declared, never before.
-        let closed = self.main_handler_closed.read().unwrap();
-        if *closed {
+        // The message is routed with the gate entered, and the face is closed once every
+        // message has left it. A flag tested before routing would not do: the face could be
+        // closed between the test and the routing. And a message that is being routed when the
+        // next remote takes over is routed to its end first, with everything it sends to the
+        // other faces: what the closing of the face withdraws is then sent after what the
+        // message declared, never before.
+        let Some(_routing) = self.routing.enter() else {
             tracing::debug!(
                 "Uplink: message of {} dropped, its face is closed",
                 self.main_handler.face.state.zid
             );
             return Ok(());
-        }
+        };
         self.main_handler.handle_message(msg)
     }
 
