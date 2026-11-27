@@ -892,6 +892,219 @@ fn a_refused_query_is_reported() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// What the budgets count
+// ---------------------------------------------------------------------------------------------
+
+/// Counts what a thread asks of the allocator and what it gives back.
+mod heap {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
+
+    struct Counting;
+
+    thread_local! {
+        static ASKED: Cell<usize> = const { Cell::new(0) };
+        static GIVEN_BACK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn count(asked: usize, given_back: usize) {
+        let _ = ASKED.try_with(|bytes| bytes.set(bytes.get() + asked));
+        let _ = GIVEN_BACK.try_with(|bytes| bytes.set(bytes.get() + given_back));
+    }
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = System.alloc(layout);
+            if !ptr.is_null() {
+                count(layout.size(), 0);
+            }
+            ptr
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let ptr = System.alloc_zeroed(layout);
+            if !ptr.is_null() {
+                count(layout.size(), 0);
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout);
+            count(0, layout.size());
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let new = System.realloc(ptr, layout, new_size);
+            if !new.is_null() {
+                count(new_size, layout.size());
+            }
+            new
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    /// A moment of the calling thread, from which what it asks of the allocator is counted.
+    pub(super) struct Mark {
+        asked: usize,
+        given_back: usize,
+    }
+
+    impl Mark {
+        pub(super) fn new() -> Self {
+            Self {
+                asked: ASKED.with(Cell::get),
+                given_back: GIVEN_BACK.with(Cell::get),
+            }
+        }
+
+        /// The bytes that the thread has asked for since.
+        pub(super) fn asked(&self) -> usize {
+            ASKED.with(Cell::get) - self.asked
+        }
+
+        /// The bytes that the thread holds more than it did.
+        pub(super) fn held(&self) -> isize {
+            self.asked() as isize - (GIVEN_BACK.with(Cell::get) - self.given_back) as isize
+        }
+    }
+}
+
+// The budgets count what the sender holds: the bytes that it has asked of the allocator for
+// the messages it has taken are never more than what these messages are charged, for messages
+// of every kind, when they are handed over and when the task has sorted them into its queues
+// and tables. When everything has been sent, nothing is kept for it.
+#[test]
+fn the_budgets_count_what_a_sender_holds() {
+    let mut rig = Rig::new(HandoverConf {
+        data_bytes: 4 << 20,
+        large_bytes: 4 << 20,
+        reserve_min_bytes: 64 * 1024,
+        reserve_max_bytes: 4 << 20,
+        ..conf()
+    });
+    // A write is pending: what is handed over stays with the sender.
+    rig.admit(&put(DATA, 900), 0).unwrap();
+    assert!(rig.start_write(0));
+    // The messages are made before anything is counted.
+    let mut msgs = Vec::new();
+    // Small publications: what they are charged is almost all for what is kept beside them.
+    msgs.extend((0..2_000).map(|_| put(DATA, 1)));
+    // Publications that use key expression ids, and the undeclarations that wait for them.
+    msgs.extend((1..=500).map(|id| put_key(Priority::Background, 16, id)));
+    msgs.extend((1..=500).map(undeclare_key));
+    // Queries whose branch ends before the age limit, and others; replies; finals;
+    // declarations; a message longer than a batch.
+    msgs.extend((0..300).map(|rid| query(rid, Some(Duration::from_millis(100)))));
+    msgs.extend((0..300).map(|rid| query(1_000 + rid, None)));
+    msgs.extend((0..300).map(|rid| reply_on(rid, 16, "robot/srv/some/key".into())));
+    msgs.extend((0..300).map(fin));
+    msgs.extend((1..=200).map(|id| declare_key(1_000 + id)));
+    msgs.push(put(DATA, 40 * 1024));
+
+    let used = rig.used();
+    let mark = heap::Mark::new();
+    for msg in &msgs {
+        rig.admit(msg, 0).unwrap();
+    }
+    let charged = (rig.used() - used) as isize;
+    let held = mark.held();
+    assert!(
+        held <= charged,
+        "handed over: {held} bytes held, {charged} charged"
+    );
+
+    // The task takes them and sorts them.
+    let now = rig.at(0);
+    for _ in 0..msgs.len() / task::QUANTUM + 2 {
+        assert!(matches!(
+            rig.task.as_mut().unwrap().step(now),
+            Step::Idle(_)
+        ));
+    }
+    assert_eq!(rig.task.as_ref().unwrap().nodes(), msgs.len() + 1);
+    let charged = (rig.used() - used) as isize;
+    let held = mark.held();
+    assert!(
+        held <= charged + SENDER_FIXED as isize,
+        "in the queues: {held} bytes held, {charged} charged"
+    );
+
+    // Everything is sent. Nothing of it is charged any more, and nothing is kept for it.
+    rig.complete_write(1);
+    let now = rig.at(1);
+    loop {
+        let task = rig.task.as_mut().unwrap();
+        match task.step(now) {
+            Step::Write(batch) => task.written(batch, now),
+            Step::Again => {}
+            Step::Idle(_) => break,
+            _ => panic!("the sender closed"),
+        }
+    }
+    assert_eq!(rig.used(), 0);
+    assert_eq!(rig.task.as_ref().unwrap().nodes(), 0);
+    assert!(rig.undelivered().is_empty());
+    let held = mark.held();
+    assert!(
+        held <= SENDER_FIXED as isize,
+        "everything sent: {held} bytes held"
+    );
+}
+
+// A message that is refused for its budget asks nothing of the allocator: the room is taken
+// before anything is made for the message.
+#[test]
+fn a_refusal_asks_nothing_of_the_allocator() {
+    let rig = Rig::new(conf());
+    while rig.admit(&put(DATA, 900), 0).is_ok() {}
+    while rig.admit(&put(DATA, 1), 0).is_ok() {}
+    let publication = put(DATA, 900);
+    let question = query(3, Some(Duration::from_secs(1)));
+    // The report of an unsent query has its place among the reports from here on.
+    assert_eq!(rig.admit(&question, 0), Err(Refusal::LinkBudget));
+    let mark = heap::Mark::new();
+    assert_eq!(rig.admit(&publication, 0), Err(Refusal::LinkBudget));
+    assert_eq!(rig.admit(&question, 0), Err(Refusal::LinkBudget));
+    assert_eq!(mark.asked(), 0, "a refusal asked for memory");
+}
+
+// A control message that a producer has prepared when the sender ends holds its part of the
+// reserve until the producer gives it back: the minimum of the link goes back to the process
+// without that part, so that no other link is given bytes that are still in use.
+#[test]
+fn a_prepared_control_message_keeps_its_reserve_when_the_sender_ends() {
+    let conf = conf();
+    // The process has room for the minimum reserve of one link.
+    let pool = ProcessPool::new(conf.reserve_min_bytes);
+    let mut rig = Rig::in_pool(conf.clone(), pool.clone()).unwrap();
+    let at = rig.at(0);
+    let prepared = rig
+        .sender
+        .prepare(declare_key(1).as_ref(), None, at)
+        .unwrap();
+    let held = rig.sender.usage().reserve;
+    assert!(held > 0);
+    assert_eq!(pool.in_use(), conf.reserve_min_bytes);
+
+    rig.task.take().unwrap().abort();
+    assert_eq!(pool.in_use(), held, "the reserve of a message that exists");
+    assert_eq!(
+        Rig::in_pool(conf.clone(), pool.clone()).err(),
+        Some(ActivationError::ReserveUnavailable)
+    );
+
+    assert_eq!(rig.sender.commit(prepared).err(), Some(Refusal::Closed));
+    assert_eq!(pool.in_use(), 0);
+    assert_eq!(rig.sender.usage(), Usage::default());
+    assert!(Rig::in_pool(conf, pool).is_ok());
+}
+
+// ---------------------------------------------------------------------------------------------
 // Life cycle
 // ---------------------------------------------------------------------------------------------
 
@@ -1410,7 +1623,7 @@ fn while_a_write_is_pending_no_other_batch_is_given() {
     rig.admit(&put(DATA, 100), 0).unwrap();
     assert!(rig.start_write(0));
     let written = rig.writing.as_ref().unwrap().as_slice().to_vec();
-    for ms in 1..50 {
+    for ms in 1..20 {
         rig.admit(&put(Priority::RealTime, 10), ms).unwrap();
         rig.admit(&declare_key(ms as ExprId), ms).unwrap();
         assert!(!rig.start_write(ms));

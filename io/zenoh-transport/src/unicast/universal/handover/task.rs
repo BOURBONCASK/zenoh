@@ -26,9 +26,9 @@ use zenoh_buffers::{
     writer::{BacktrackableWriter, HasWriter, Writer},
     ZBuf,
 };
-use zenoh_codec::{RCodec, WCodec, Zenoh080, Zenoh080Condition};
+use zenoh_codec::{RCodec, WCodec, Zenoh080, Zenoh080Bounded};
 use zenoh_protocol::{
-    core::{CongestionControl, Encoding, ExprId, Priority, Reliability, WireExpr},
+    core::{CongestionControl, Encoding, ExprId, ExprLen, Priority, Reliability, WireExpr},
     network::{ext, NetworkBody, NetworkMessage, NetworkMessageExt, Request, RequestId, Response},
     transport::{
         fragment::{self, FragmentHeader},
@@ -38,7 +38,7 @@ use zenoh_protocol::{
 };
 
 use super::{
-    encoded_len, loss_charge, reply_key, Charge, Class, CloseReason, Entry, Item, PoolKind, Sender,
+    encoded_len, loss_charge, Charge, Class, CloseReason, Entry, Item, PoolKind, Sender,
     UndeliveredReason, ENTRY_CHARGE, LOSS_CAPACITY, LOSS_CHARGE, REPLIES_DROPPED,
 };
 use crate::common::{
@@ -325,22 +325,24 @@ impl SenderTask {
         let mut entry = match item {
             Item::ReplyLost(rid, key, lane) => {
                 self.sender.loss_record_consumed();
-                // The record came with room in the reserve for the query in `lost` and for its
-                // key: the key goes into the error reply, which takes its own room.
-                self.sender.release(&Charge {
-                    kind: PoolKind::Reserve,
-                    bytes: loss_charge(&key) - LOSS_CHARGE,
-                });
                 // The error reply takes the place that the refused reply would have had: in
                 // front of the final of the query, which comes behind.
-                if let Some(mut marker) = Self::announce(
+                let announced = Self::announce(
                     &self.sender,
                     &mut self.lost,
                     (rid, key.as_deref()),
                     lane,
                     now,
                     true,
-                )? {
+                );
+                // The record came with room in the reserve for the query in `lost` and for its
+                // key. The key is in the error reply now, which has its own room.
+                self.sender.release(&Charge {
+                    kind: PoolKind::Reserve,
+                    bytes: loss_charge(&key) - LOSS_CHARGE,
+                });
+                drop(key);
+                if let Some(mut marker) = announced? {
                     marker.seq = self.next_seq();
                     self.push_back(marker);
                 }
@@ -441,11 +443,21 @@ impl SenderTask {
         lane: usize,
         now: Instant,
     ) -> Result<Box<Entry>, CloseReason> {
+        /// What the error reply takes besides its key, at most.
+        const MARKER_LEN: usize = 64;
+        /// What making it takes besides a copy of its key, for as long as it is encoded.
+        const MARKER_SCRATCH: usize = 256;
+
         let priority = if sender.conf.is_qos {
             Priority::try_from(lane as u8).unwrap_or(Priority::DEFAULT)
         } else {
             Priority::DEFAULT
         };
+        // The room first: for the entry, and for the message that the codec encodes it from.
+        let key_len = key.map_or(0, str::len);
+        let mut charge = sender
+            .reserve_take(ENTRY_CHARGE + MARKER_LEN + key_len + MARKER_SCRATCH + key_len)
+            .ok_or(CloseReason::ReserveOverflow)?;
         let msg = NetworkMessage {
             body: NetworkBody::Response(Response {
                 rid,
@@ -469,11 +481,16 @@ impl SenderTask {
             reliability: Reliability::Reliable,
         };
         let len = encoded_len(msg.as_ref());
-        let charge = sender
-            .reserve_take(len + ENTRY_CHARGE)
-            .ok_or(CloseReason::ReserveOverflow)?;
         let mut bytes = Vec::with_capacity(len);
         let _ = Zenoh080::new().write(&mut (&mut bytes).writer(), msg.as_ref());
+        drop(msg);
+        // What was taken for the making goes back.
+        let kept = (len + ENTRY_CHARGE).min(charge.bytes);
+        sender.release(&Charge {
+            kind: PoolKind::Reserve,
+            bytes: charge.bytes - kept,
+        });
+        charge.bytes = kept;
         sender.count_entry(lane, len);
         Ok(Box::new(Entry {
             bytes,
@@ -826,9 +843,11 @@ impl SenderTask {
                     .counters
                     .replies_lost
                     .fetch_add(1, Ordering::Relaxed);
-                let key = encoded_reply_key(&entry.bytes);
+                // The key is read where it stands, in the bytes of the reply: the reply is
+                // freed when its error reply is made.
+                let key = encoded_reply_key(&entry.bytes[entry.skip..]);
                 let l = entry.lane;
-                let query = (rid, key.as_deref());
+                let query = (rid, key);
                 match Self::announce(&self.sender, &mut self.lost, query, l, now, false) {
                     // In the place of the reply: in front of the final of the query, which
                     // may be queued already.
@@ -946,9 +965,9 @@ impl Drop for SenderTask {
     }
 }
 
-/// The key expression of an encoded reply, when it is written in full: what [`reply_key`]
-/// gives for the reply before it is encoded.
-fn encoded_reply_key(bytes: &[u8]) -> Option<Box<str>> {
+/// The key expression of an encoded reply, when it is written in full: what
+/// [`reply_key`](super::reply_key) gives for the reply before it is encoded. It is read where it stands, without a copy.
+fn encoded_reply_key(bytes: &[u8]) -> Option<&str> {
     use zenoh_protocol::{
         common::imsg,
         network::{id, response::flag},
@@ -957,14 +976,15 @@ fn encoded_reply_key(bytes: &[u8]) -> Option<Box<str>> {
     let mut reader = bytes.reader();
     let codec = Zenoh080::new();
     let header: u8 = codec.read(&mut reader).ok()?;
-    if imsg::mid(header) != id::RESPONSE {
+    if imsg::mid(header) != id::RESPONSE || !imsg::has_flag(header, flag::N) {
         return None;
     }
     let _rid: RequestId = codec.read(&mut reader).ok()?;
-    let wire_expr: WireExpr<'static> = Zenoh080Condition::new(imsg::has_flag(header, flag::N))
-        .read(&mut reader)
-        .ok()?;
-    reply_key(&wire_expr)
+    // The key expression as the codec reads it: its scope, then its suffix with its length.
+    let scope: ExprId = Zenoh080Bounded::<ExprId>::new().read(&mut reader).ok()?;
+    let len: usize = Zenoh080Bounded::<ExprLen>::new().read(&mut reader).ok()?;
+    let suffix = std::str::from_utf8(reader.get(..len)?).ok()?;
+    (scope == 0 && !suffix.is_empty()).then_some(suffix)
 }
 
 /// True for a query every branch of which has ended: the one who asked has its final, and what

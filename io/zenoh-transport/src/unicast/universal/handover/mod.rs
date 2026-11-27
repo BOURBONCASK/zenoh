@@ -28,6 +28,7 @@
 use std::{
     any::Any,
     collections::{LinkedList, VecDeque},
+    mem::size_of,
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
@@ -64,15 +65,56 @@ pub const QUERY_EXPIRED: &str = "Congestion: query expired before transmission";
 /// dropped.
 pub const REPLIES_DROPPED: &str = "Congestion: replies dropped";
 
-/// What an entry is charged on top of its encoded bytes: the entry itself, its list node, its
-/// part of the key expression and parking bookkeeping.
-pub(crate) const ENTRY_CHARGE: usize = 128;
-/// What a reply-loss record is charged, from its admission until the final of its query.
-pub(crate) const LOSS_CHARGE: usize = 64;
+// What the budgets count.
+//
+// A budget of a link (of a priority, for large messages, the reserve) and the budget of the
+// process bound the bytes that a sender asks of the allocator for the messages it has taken:
+// their encoded bytes, and everything that it keeps for each of them, from before the first of
+// those bytes is asked for until the last is given back. The charges below are what one
+// message can keep at most, from the sizes of the types that are kept. What a sender holds
+// whatever the traffic is not in the budgets; it is at most [`SENDER_FIXED`] and the batch.
+
+/// The bookkeeping of the allocator for one allocation, as it is counted here.
+const ALLOCATION: usize = 16;
+const POINTER: usize = size_of::<usize>();
+
+/// What an entry is charged on top of its encoded bytes.
+pub(crate) const ENTRY_CHARGE: usize =
+    // The entry, and the allocation of its bytes.
+    size_of::<Entry>() + 2 * ALLOCATION
+    // Its node in the list of what is handed over.
+    + size_of::<Item>() + 2 * POINTER + ALLOCATION
+    // Its place in the queue of its priority, which keeps the room of four times what it
+    // holds at most, and in the batch that carries it.
+    + 4 * POINTER + 2 * POINTER;
+/// What a table of the task keeps for one of its entries, in entries: a table keeps the room
+/// of four times what it holds at most, a little more than that in its buckets.
+const TABLE: usize = 6;
+/// What an ordered set of the task keeps for one of its elements, in elements.
+const ORDERED: usize = 3;
+/// What a message that refers to a key expression id of the sender is charged for the count of
+/// the uses of that id.
+pub(super) const KEY_CHARGE: usize = TABLE * (size_of::<(ExprId, u32)>() + 1);
+/// What an undeclaration is charged for the wait for the last use of its id.
+pub(super) const PARK_CHARGE: usize =
+    TABLE * (size_of::<(ExprId, Box<Entry>)>() + 1) + ORDERED * size_of::<(Instant, ExprId)>();
+/// What a query is charged for what it keeps besides its bytes, and for its place among the
+/// queries whose routing branch ends early.
+pub(super) const REQUEST_CHARGE: usize =
+    size_of::<RequestMeta>() + ALLOCATION + ORDERED * size_of::<(Instant, u64, usize)>();
+/// What a reply-loss record is charged, from its admission until the final of its query: its
+/// node in the list of what is handed over, then its query among those with lost replies.
+pub(crate) const LOSS_CHARGE: usize =
+    size_of::<Item>() + 2 * POINTER + ALLOCATION + TABLE * (size_of::<RequestId>() + 1);
 /// Reply-loss records waiting in the intake, and query ids with lost replies, at most.
 pub(crate) const LOSS_CAPACITY: usize = 1024;
 /// Queries reported as not sent and not yet taken by the completion task, at most.
 pub(crate) const COMPLETION_CAPACITY: usize = 1024;
+/// What a sender asks of the allocator at most, whatever the traffic, besides its batch and
+/// outside every budget: the reports of unsent queries that wait for routing, and the room
+/// that its queues and tables keep when they are empty.
+pub(crate) const SENDER_FIXED: usize =
+    COMPLETION_CAPACITY * size_of::<Undelivered>() + size_of::<Sender>() + 16 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct HandoverConf {
@@ -389,13 +431,24 @@ pub(super) enum Item {
 /// replies of the query: an error reply without a key is dropped by a session that has a
 /// namespace and denied by the access control, where the replies themselves pass.
 pub(super) fn loss_charge(key: &Option<Box<str>>) -> usize {
-    LOSS_CHARGE + key.as_ref().map_or(0, |key| key.len())
+    LOSS_CHARGE + key.as_ref().map_or(0, |key| key.len() + ALLOCATION)
 }
 
 /// The key expression of a reply, when it is written in full and not relative to a declared
 /// id: a router forwards every reply that way.
-pub(super) fn reply_key(wire_expr: &zenoh_protocol::core::WireExpr) -> Option<Box<str>> {
-    (wire_expr.scope == 0 && !wire_expr.suffix.is_empty()).then(|| wire_expr.suffix.as_ref().into())
+pub(super) fn reply_key<'a>(wire_expr: &'a zenoh_protocol::core::WireExpr<'_>) -> Option<&'a str> {
+    (wire_expr.scope == 0 && !wire_expr.suffix.is_empty()).then(|| wire_expr.suffix.as_ref())
+}
+
+/// The reserve of a link.
+#[derive(Default)]
+struct ReserveUse {
+    /// What control messages, finals, markers and reply-loss records hold of it.
+    used: usize,
+    /// The sender has ended: the minimum of the link is not kept for it any more. What is
+    /// still held of it (by a message that a producer has prepared and not yet handed over)
+    /// stays taken from the process pool until it is given back.
+    ended: bool,
 }
 
 const OPEN: u8 = 0;
@@ -427,11 +480,10 @@ pub(crate) struct Sender {
     large: AtomicUsize,
     /// Held for a few instructions: the part of the reserve above the minimum of the link is
     /// taken from and given back to the process pool together with the change of this value.
-    reserve: Mutex<usize>,
+    reserve: Mutex<ReserveUse>,
     entries: AtomicUsize,
     block_first: [AtomicBool; Priority::NUM],
     loss_records: AtomicUsize,
-    reserve_released: AtomicBool,
     undelivered: Mutex<VecDeque<Undelivered>>,
     pub(crate) counters: Counters,
     /// Something was handed over, sealed or closed: the task of the sender has work.
@@ -470,11 +522,10 @@ impl Sender {
             data: Default::default(),
             queued: Default::default(),
             large: AtomicUsize::new(0),
-            reserve: Mutex::new(0),
+            reserve: Mutex::new(ReserveUse::default()),
             entries: AtomicUsize::new(0),
             block_first: Default::default(),
             loss_records: AtomicUsize::new(0),
-            reserve_released: AtomicBool::new(false),
             undelivered: Mutex::new(VecDeque::new()),
             counters: Counters::default(),
             wake: tokio::sync::Notify::new(),
@@ -560,6 +611,24 @@ impl Sender {
         // buffer of exactly that length.
         let len = encoded_len(msg);
         let mut bytes_charged = len + ENTRY_CHARGE;
+        let key_use = msg
+            .wire_expr()
+            .filter(|w| w.mapping == Mapping::Sender && w.scope != 0)
+            .map(|w| w.scope);
+        let (declares_key, undeclares_key) = match msg.body {
+            NetworkBodyRef::Declare(d) => match &d.body {
+                DeclareBody::DeclareKeyExpr(k) => (Some(k.id), None),
+                DeclareBody::UndeclareKeyExpr(k) => (None, Some(k.id)),
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        if key_use.is_some() {
+            bytes_charged += KEY_CHARGE;
+        }
+        if undeclares_key.is_some() {
+            bytes_charged += PARK_CHARGE;
+        }
         // A query keeps room for another timeout in front of its head, and is charged what
         // writing its head again needs when it is started: a copy of the head and its key.
         let mut head = None;
@@ -567,7 +636,7 @@ impl Sender {
             let mut counter = Counter(0);
             let _ = Zenoh080::new().write(&mut counter, &r.payload);
             let head_len = len.saturating_sub(counter.0);
-            bytes_charged += HEAD_ROOM + 2 * head_len + 16;
+            bytes_charged += REQUEST_CHARGE + HEAD_ROOM + 2 * head_len + 16 + 2 * ALLOCATION;
             head = Some(head_len);
         }
         let room = head.map_or(0, |_| HEAD_ROOM);
@@ -593,18 +662,6 @@ impl Sender {
             return Err(self.refuse(Refusal::TooLarge, class, rid, branch, msg, lane));
         }
 
-        let wire_expr = msg.wire_expr();
-        let key_use = wire_expr
-            .filter(|w| w.mapping == Mapping::Sender && w.scope != 0)
-            .map(|w| w.scope);
-        let (declares_key, undeclares_key) = match msg.body {
-            NetworkBodyRef::Declare(d) => match &d.body {
-                DeclareBody::DeclareKeyExpr(k) => (Some(k.id), None),
-                DeclareBody::UndeclareKeyExpr(k) => (None, Some(k.id)),
-                _ => (None, None),
-            },
-            _ => (None, None),
-        };
         let mut request = None;
         let expiry = match (class, &msg.body) {
             (Class::Reserve, _) => None,
@@ -713,7 +770,7 @@ impl Sender {
     pub(crate) fn usage(&self) -> Usage {
         let mut usage = Usage {
             large: self.large.load(Ordering::Acquire),
-            reserve: *self.reserve.lock().unwrap(),
+            reserve: self.reserve.lock().unwrap().used,
             entries: self.entries.load(Ordering::Acquire),
             ..Usage::default()
         };
@@ -763,7 +820,8 @@ impl Sender {
 
     /// The queries that were not sent since the last call (bounded).
     pub(crate) fn take_undelivered(&self) -> Vec<Undelivered> {
-        self.undelivered.lock().unwrap().drain(..).collect()
+        // With their room: nothing is kept for reports that have been taken.
+        std::mem::take(&mut *self.undelivered.lock().unwrap()).into()
     }
 
     // -- used by the task ----------------------------------------------------------------
@@ -865,21 +923,33 @@ impl Sender {
                 self.pool.give(charge.bytes);
             }
             PoolKind::Reserve => {
-                // Only the part above the minimum of the link came from the process pool.
-                let min = self.conf.reserve_min_bytes;
-                let mut used = self.reserve.lock().unwrap();
-                let after = *used - charge.bytes;
+                // While the sender lives, only the part above the minimum of the link came
+                // from the process pool, and the minimum is kept. When it has ended, what is
+                // given back goes to the process pool whole.
+                let mut reserve = self.reserve.lock().unwrap();
+                let kept = if reserve.ended {
+                    0
+                } else {
+                    self.conf.reserve_min_bytes
+                };
+                let after = reserve.used - charge.bytes;
                 self.pool
-                    .give(used.saturating_sub(min) - after.saturating_sub(min));
-                *used = after;
+                    .give(reserve.used.saturating_sub(kept) - after.saturating_sub(kept));
+                reserve.used = after;
             }
         }
     }
 
-    /// Gives the minimum reserve of the link back, once.
+    /// The sender has ended: the minimum reserve of the link goes back to the process pool,
+    /// once, except what is still held of it. A producer that prepared a control message
+    /// before the end and hands it over after it gives that part back itself, when its
+    /// message is refused: until then the bytes exist, and the pool counts them.
     pub(super) fn release_minimum(&self) {
-        if !self.reserve_released.swap(true, Ordering::AcqRel) {
-            self.pool.give(self.conf.reserve_min_bytes);
+        let mut reserve = self.reserve.lock().unwrap();
+        if !reserve.ended {
+            reserve.ended = true;
+            self.pool
+                .give(self.conf.reserve_min_bytes.saturating_sub(reserve.used));
         }
     }
 
@@ -895,16 +965,18 @@ impl Sender {
             // The minimum of the link was taken at activation: the reserve is used up to it
             // without asking the process pool.
             let min = conf.reserve_min_bytes;
-            let mut used = self.reserve.lock().unwrap();
-            let after = used
+            let mut reserve = self.reserve.lock().unwrap();
+            let kept = if reserve.ended { 0 } else { min };
+            let after = reserve
+                .used
                 .checked_add(bytes)
                 .filter(|sum| *sum <= conf.reserve_max_bytes.max(min))
                 .ok_or(Refusal::LinkBudget)?;
-            let above = after.saturating_sub(min) - used.saturating_sub(min);
+            let above = after.saturating_sub(kept) - reserve.used.saturating_sub(kept);
             if above > 0 && !self.pool.try_take(above) {
                 return Err(Refusal::ProcessLimit);
             }
-            *used = after;
+            reserve.used = after;
             return Ok(Charge {
                 kind: PoolKind::Reserve,
                 bytes,
@@ -969,18 +1041,20 @@ impl Sender {
     /// record goes through the intake like a message, and the error reply that stands for the
     /// dropped replies takes its place there. If it cannot be recorded, the transport is
     /// closed.
-    fn record_lost_reply(&self, rid: RequestId, key: Option<Box<str>>, lane: usize) {
+    fn record_lost_reply(&self, rid: RequestId, key: Option<&str>, lane: usize) {
         self.counters.replies_lost.fetch_add(1, Ordering::Relaxed);
         if !try_add(&self.loss_records, 1, LOSS_CAPACITY) {
             self.request_close(CloseReason::ReserveOverflow);
             return;
         }
-        let charge = loss_charge(&key);
+        // The room first, then the record and its copy of the key.
+        let charge = LOSS_CHARGE + key.map_or(0, |key| key.len() + ALLOCATION);
         if self.reserve_for(Class::Reserve, 0, charge, 0).is_err() {
             self.loss_records.fetch_sub(1, Ordering::AcqRel);
             self.request_close(CloseReason::ReserveOverflow);
             return;
         }
+        let key: Option<Box<str>> = key.map(Box::from);
         let mut item = LinkedList::new();
         item.push_back(Item::ReplyLost(rid, key, lane));
         {
