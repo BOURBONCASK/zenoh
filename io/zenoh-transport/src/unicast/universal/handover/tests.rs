@@ -16,7 +16,7 @@
 //!
 //! The tests drive the sender by hand: they decide when a batch is taken, when its write
 //! completes and what time it is. What the peer would deliver is read back with
-//! [`TestReceiver`]. No test sleeps.
+//! [`TestReceiver`]. No test sleeps to wait for the sender.
 
 use std::{
     any::Any,
@@ -34,7 +34,7 @@ use zenoh_protocol::{
         NetworkBody, NetworkMessage, NetworkMessageExt, Push, Request, RequestId, Response,
         ResponseFinal, UndeclareKeyExpr,
     },
-    transport::TransportSn,
+    transport::{PrioritySn, TransportSn},
     zenoh::{PushBody, Put, Query, Reply, RequestBody, ResponseBody},
 };
 
@@ -195,11 +195,38 @@ impl Rig {
         pool: Arc<ProcessPool>,
         fragmentation_markers: bool,
     ) -> Result<Self, ActivationError> {
+        Self::numbered(
+            conf,
+            pool,
+            fragmentation_markers,
+            Bits::from(TransportSn::MAX),
+            0,
+        )
+    }
+
+    /// With sequence numbers of `resolution` that start at `initial`, as the two sides agree
+    /// on when the transport is opened.
+    fn numbered(
+        conf: HandoverConf,
+        pool: Arc<ProcessPool>,
+        fragmentation_markers: bool,
+        resolution: Bits,
+        initial: TransportSn,
+    ) -> Result<Self, ActivationError> {
         let channels = if conf.is_qos { Priority::NUM } else { 1 };
         let priorities = (0..channels)
-            .map(|_| TransportPriorityTx::make(Bits::from(TransportSn::MAX)).unwrap())
+            .map(|_| {
+                let priority = TransportPriorityTx::make(resolution).unwrap();
+                priority
+                    .sync(PrioritySn {
+                        reliable: initial,
+                        best_effort: initial,
+                    })
+                    .unwrap();
+                priority
+            })
             .collect::<Vec<_>>();
-        let rx = TestReceiver::new(Bits::from(TransportSn::MAX), fragmentation_markers);
+        let rx = TestReceiver::new(resolution, fragmentation_markers).starting_at(initial);
         let (sender, task) = Sender::activate(conf, pool.clone(), &priorities)?;
         Ok(Self {
             t0: Instant::now(),
@@ -330,6 +357,60 @@ fn a_peer_without_fragmentation_markers_reassembles() {
     rig.pump(0);
     assert_eq!(rig.rx.put_sizes(), sizes);
     assert!(rig.rx.errors.is_empty(), "{:?}", rig.rx.errors);
+}
+
+// The sequence numbers of a priority go on from the number that was agreed when the
+// transport was opened, and around the end of their range, for frames and for fragments: the
+// peer takes every message, in order, in each priority.
+#[test]
+fn sequence_numbers_go_around_their_range_in_every_priority() {
+    // One byte on the wire: seven bits.
+    let resolution = Bits::U8;
+    let range: usize = 1 << 7;
+    let mut rig = Rig::numbered(
+        HandoverConf {
+            large_bytes: 1 << 20,
+            ..conf()
+        },
+        ProcessPool::new(1 << 30),
+        true,
+        resolution,
+        (range - 3) as TransportSn,
+    )
+    .unwrap();
+    let priorities = [Priority::RealTime, DATA, Priority::Background];
+    let mut expected = Vec::new();
+    let mut batches = 0;
+    for i in 0..range + 16 {
+        for priority in priorities {
+            // Now and then a message of several fragments, each with its own number.
+            let size = if i % 16 == 3 { 3 * MTU as usize + i } else { 8 + i };
+            rig.admit(&put(priority, size), 0).unwrap();
+            expected.push((priority, size));
+        }
+        batches += rig.pump(0);
+    }
+    // Every priority has used more numbers than its range holds: one for each of its
+    // frames, which no batch holds two of here, and one for each fragment.
+    assert!(batches > range);
+    for priority in priorities {
+        let sizes = |all: Vec<(Priority, usize)>| {
+            all.into_iter()
+                .filter(|(p, _)| *p == priority)
+                .map(|(_, size)| size)
+                .collect::<Vec<_>>()
+        };
+        let seen = rig
+            .seen()
+            .into_iter()
+            .filter_map(|s| match s {
+                Seen::Put(p, size, _) => Some((p, size)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes(seen), sizes(expected.clone()), "{priority:?}");
+    }
+    assert_eq!(rig.used(), 0);
 }
 
 // Without QoS there is one queue: everything is delivered in the order of admission.

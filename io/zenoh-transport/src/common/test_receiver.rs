@@ -24,7 +24,7 @@ use zenoh_codec::{RCodec, Zenoh080};
 use zenoh_protocol::{
     core::{Bits, ExprId, Priority, Reliability},
     network::{DeclareBody, NetworkBody, NetworkMessage, RequestId},
-    transport::{Fragment, Frame, TransportBody, TransportMessage},
+    transport::{Fragment, Frame, TransportBody, TransportMessage, TransportSn},
     zenoh::{PushBody, ResponseBody},
 };
 
@@ -71,6 +71,14 @@ impl TestReceiver {
             delivered: Vec::new(),
             errors: Vec::new(),
         }
+    }
+
+    /// The peer whose next frame, in every channel, has the sequence number `sn`.
+    pub(crate) fn starting_at(mut self, sn: TransportSn) -> Self {
+        for channel in self.channels.iter_mut().flatten() {
+            channel.sync(sn).unwrap();
+        }
+        self
     }
 
     /// Reads the content of one batch (not finalized: without length prefix or compression).
