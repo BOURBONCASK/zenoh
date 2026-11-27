@@ -365,8 +365,6 @@ pub(super) struct Entry {
     pub(super) expiry: Option<Instant>,
     pub(super) request: Option<Box<RequestMeta>>,
     pub(super) charge: Charge,
-    /// Discarded in place: nothing left but its position in the queue.
-    pub(super) dead: bool,
 }
 
 pub(super) enum Item {
@@ -640,7 +638,6 @@ impl Sender {
             expiry,
             request,
             charge,
-            dead: false,
         });
         let mut item = LinkedList::new();
         item.push_back(Item::Entry(entry));

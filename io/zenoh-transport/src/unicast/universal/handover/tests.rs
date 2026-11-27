@@ -615,6 +615,53 @@ fn a_started_message_is_completed_after_its_age() {
     assert_eq!(rig.rx.put_sizes(), [large]);
 }
 
+// What expires behind a message that does not expire is freed, not only refunded. A large
+// message is sent a fragment at a time by a link that advances; the final of a query waits
+// behind it and never expires; publications come, expire behind the final, and others take the
+// room that they gave back, again and again. The sender holds the messages that its budgets
+// count and no other.
+#[test]
+fn what_expires_behind_a_final_is_freed() {
+    let mut rig = Rig::new(conf());
+    let large = 40 * MTU as usize;
+    rig.admit(&put(DATA, large), 0).unwrap();
+    assert!(rig.start_write(0));
+    rig.admit(&fin(1), 0).unwrap();
+    let mut ms = 0;
+    let mut expired = 0;
+    for _ in 0..20 {
+        let mut admitted = 0;
+        while rig.admit(&put(DATA, 100), ms).is_ok() {
+            admitted += 1;
+        }
+        assert!(admitted > 10, "{admitted}");
+        expired += admitted;
+        // The link takes one more fragment, after the age of the publications and well inside
+        // the close period.
+        ms += MAX_AGE_MS + 1;
+        rig.complete_write(ms);
+        assert!(rig.start_write(ms));
+        // Every step examines a bounded number of entries.
+        for _ in 0..admitted / task::QUANTUM + 1 {
+            assert!(!rig.start_write(ms));
+        }
+        assert_eq!(rig.closed, None);
+        // The large message, in emission, and the final.
+        assert_eq!(rig.sender.usage().entries, 2);
+        assert_eq!(
+            rig.task.as_ref().unwrap().nodes(),
+            2,
+            "the sender holds messages whose charge it gave back"
+        );
+    }
+    assert_eq!(rig.sender.status().expired, expired);
+    rig.complete_write(ms);
+    rig.pump(ms);
+    assert_eq!(rig.seen(), [Seen::Put(DATA, large, 0), Seen::Final(1)]);
+    assert_eq!(rig.used(), 0);
+    assert_eq!(rig.task.as_ref().unwrap().nodes(), 0);
+}
+
 // A final is never discarded for its age.
 #[test]
 fn a_final_does_not_expire() {

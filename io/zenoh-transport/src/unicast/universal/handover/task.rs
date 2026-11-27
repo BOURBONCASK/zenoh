@@ -73,14 +73,33 @@ struct Emission {
     offset: usize,
 }
 
+/// A queue keeps the room of at most four times what it holds, and of this many entries.
+const MIN_CAPACITY: usize = 32;
+
+/// Gives back the room that a queue keeps for entries that have left it: what a burst needed
+/// is not kept after the burst.
+fn trim<T>(queue: &mut VecDeque<T>) {
+    if queue.capacity() > MIN_CAPACITY && queue.len() < queue.capacity() / 4 {
+        queue.shrink_to((queue.len() * 2).max(MIN_CAPACITY));
+    }
+}
+
+/// [`trim`] for the tables of the task.
+fn trim_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.capacity() > MIN_CAPACITY && map.len() < map.capacity() / 4 {
+        map.shrink_to((map.len() * 2).max(MIN_CAPACITY));
+    }
+}
+
 #[derive(Default)]
 struct Lane {
+    /// Every entry of the queue is charged to a budget: one that is discarded leaves the
+    /// queue, wherever it stands, when its charge is given back.
     queue: VecDeque<Box<Entry>>,
     emitting: Option<Emission>,
-    /// The entries at the front that have been examined for their age.
+    /// The entries at the front that have been examined for their age, and stay: control
+    /// messages, finals and the error replies that stand for dropped replies.
     swept: usize,
-    /// The entries of the queue that are not discarded.
-    live: usize,
 }
 
 pub(crate) struct SenderTask {
@@ -233,7 +252,20 @@ impl SenderTask {
             || self
                 .lanes
                 .iter()
-                .any(|lane| lane.emitting.is_some() || lane.live > 0)
+                .any(|lane| lane.emitting.is_some() || !lane.queue.is_empty())
+    }
+
+    /// The messages that the task holds, whatever their state.
+    #[cfg(test)]
+    pub(crate) fn nodes(&self) -> usize {
+        self.unclassified.len()
+            + self.parked.len()
+            + self.flight.len()
+            + self
+                .lanes
+                .iter()
+                .map(|lane| lane.queue.len() + lane.emitting.is_some() as usize)
+                .sum::<usize>()
     }
 
     fn close(&mut self, reason: CloseReason) -> Step {
@@ -306,9 +338,7 @@ impl SenderTask {
     }
 
     fn push_back(&mut self, entry: Box<Entry>) {
-        let lane = &mut self.lanes[entry.lane];
-        lane.live += 1;
-        lane.queue.push_back(entry);
+        self.lanes[entry.lane].queue.push_back(entry);
     }
 
     /// A reply of this query, with this key expression, is dropped. Gives the error reply that
@@ -404,86 +434,44 @@ impl SenderTask {
             expiry: None,
             request: None,
             charge,
-            dead: false,
         }))
     }
 
     // -- ages ----------------------------------------------------------------------------
 
-    /// Discards, in place, the publications, queries and replies that have not started
-    /// `max_age` after their admission.
+    /// Discards the publications, queries and replies that have not started `max_age` after
+    /// their admission. They leave their queue here, wherever they stand in it: what is behind
+    /// a message that does not expire (a final that waits for the fragments of a large message
+    /// in front of it) is freed like the rest, when its charge is given back.
     fn sweep(&mut self, now: Instant) -> Result<(), CloseReason> {
         let max_age = self.sender.conf.max_age;
         let mut budget = QUANTUM;
-        let mut released_keys = Vec::new();
-        let mut result = Ok(());
-        let Self {
-            lanes,
-            lost,
-            sender,
-            ..
-        } = self;
-        'lanes: for (l, lane) in lanes.iter_mut().enumerate() {
-            loop {
-                while lane.queue.front().is_some_and(|entry| entry.dead) {
-                    lane.queue.pop_front();
-                    lane.swept = lane.swept.saturating_sub(1);
-                }
-                if budget == 0 {
-                    break;
-                }
-                let Some(entry) = lane.queue.get_mut(lane.swept) else {
+        for l in 0..self.lanes.len() {
+            while budget > 0 {
+                let lane = &mut self.lanes[l];
+                let Some(entry) = lane.queue.get(lane.swept) else {
                     break;
                 };
+                if entry.class == Class::Reserve {
+                    // It stays, however old.
+                    budget -= 1;
+                    lane.swept += 1;
+                    continue;
+                }
                 if entry.admitted + max_age > now {
                     break;
                 }
                 budget -= 1;
-                lane.swept += 1;
-                if entry.class == Class::Reserve || entry.dead {
-                    continue;
-                }
-                sender.forget(entry);
-                sender.counters.expired.fetch_add(1, Ordering::Relaxed);
-                if let Some(id) = entry.key_use.take() {
-                    released_keys.push(id);
-                }
-                let mut marker = None;
-                match (entry.class, entry.rid) {
-                    (Class::Request, Some(rid)) => sender.report_undelivered(
-                        rid,
-                        UndeliveredReason::Expired,
-                        entry.request.take().and_then(|meta| meta.branch),
-                    ),
-                    (Class::Reply, Some(rid)) => {
-                        sender.counters.replies_lost.fetch_add(1, Ordering::Relaxed);
-                        let key = encoded_reply_key(&entry.bytes);
-                        match Self::announce(sender, lost, (rid, key.as_deref()), l, now, false) {
-                            Ok(announced) => marker = announced,
-                            Err(reason) => result = Err(reason),
-                        }
-                    }
-                    _ => {}
-                }
-                match marker {
-                    // The error reply takes the place of the first reply that is dropped:
-                    // in front of the final of the query, which may be queued already.
-                    Some(marker) => *entry = marker,
-                    None => {
-                        entry.dead = true;
-                        entry.bytes = Vec::new();
-                        lane.live -= 1;
-                    }
-                }
-                if result.is_err() {
-                    break 'lanes;
-                }
+                let at = lane.swept;
+                let Some(entry) = lane.queue.remove(at) else {
+                    break;
+                };
+                trim(&mut lane.queue);
+                self.sender.counters.expired.fetch_add(1, Ordering::Relaxed);
+                self.discard(entry, UndeliveredReason::Expired, at, now)?;
             }
         }
-        for id in released_keys {
-            self.release_key(id);
-        }
-        result
+        Ok(())
     }
 
     /// The admission of the oldest control message that has not started: the head of the
@@ -497,8 +485,7 @@ impl SenderTask {
             .then(|| {
                 self.lanes[Priority::Control as usize]
                     .queue
-                    .iter()
-                    .find(|entry| !entry.dead)
+                    .front()
                     .filter(|entry| entry.class == Class::Reserve)
                     .map(|entry| entry.admitted)
             })
@@ -512,11 +499,16 @@ impl SenderTask {
     /// The earliest instant at which time alone gives the task something to do.
     fn deadline(&self) -> Option<Instant> {
         let conf = &self.sender.conf;
+        // The first entry of each queue that was not examined: one that does not expire is
+        // passed by the next step, at once.
         let ages = self
             .lanes
             .iter()
             .filter_map(|lane| lane.queue.get(lane.swept))
-            .map(|entry| entry.admitted + conf.max_age);
+            .map(|entry| match entry.class {
+                Class::Reserve => entry.admitted,
+                _ => entry.admitted + conf.max_age,
+            });
         let control = self
             .oldest_control()
             .map(|admitted| admitted + conf.control_max_age);
@@ -538,14 +530,14 @@ impl SenderTask {
                     }
                     break 'lanes;
                 }
-                let Some(mut entry) = self.pop(l) else {
+                let Some((mut entry, swept)) = self.pop(l) else {
                     break;
                 };
                 if entry.expiry.is_some_and(|expiry| expiry <= now) {
                     // Not started in time. For a query this is the last moment at which it
                     // can still be held back: afterwards it may execute.
                     self.sender.counters.expired.fetch_add(1, Ordering::Relaxed);
-                    self.discard(entry, UndeliveredReason::Expired, now)?;
+                    self.discard(entry, UndeliveredReason::Expired, 0, now)?;
                     continue;
                 }
                 forward_remaining_lifetime(&mut entry, now);
@@ -569,25 +561,22 @@ impl SenderTask {
                 }
                 // It goes into the next batch. Nothing of a lower priority overtakes it.
                 let lane = &mut self.lanes[l];
-                lane.live += 1;
                 lane.queue.push_front(entry);
+                lane.swept += swept as usize;
                 break 'lanes;
             }
         }
         Ok(())
     }
 
-    /// The next entry of a lane that was not discarded.
-    fn pop(&mut self, l: usize) -> Option<Box<Entry>> {
+    /// The next entry of a lane, and whether it had been examined for its age.
+    fn pop(&mut self, l: usize) -> Option<(Box<Entry>, bool)> {
         let lane = &mut self.lanes[l];
-        while let Some(entry) = lane.queue.pop_front() {
-            lane.swept = lane.swept.saturating_sub(1);
-            if !entry.dead {
-                lane.live -= 1;
-                return Some(entry);
-            }
-        }
-        None
+        let entry = lane.queue.pop_front()?;
+        let swept = lane.swept > 0;
+        lane.swept -= swept as usize;
+        trim(&mut lane.queue);
+        Some((entry, swept))
     }
 
     fn write_frame(&self, batch: &mut WBatch, entry: &Entry, new_frame: bool) -> bool {
@@ -679,6 +668,9 @@ impl SenderTask {
             self.release_key(id);
         }
         if entry.is_final && entry.rid.is_some_and(|rid| self.lost.remove(&rid)) {
+            if self.lost.capacity() > MIN_CAPACITY && self.lost.len() < self.lost.capacity() / 4 {
+                self.lost.shrink_to((self.lost.len() * 2).max(MIN_CAPACITY));
+            }
             // The query is over: a later one with its id starts from nothing.
             self.sender.release(&Charge {
                 kind: PoolKind::Reserve,
@@ -698,19 +690,22 @@ impl SenderTask {
             return;
         }
         self.key_uses.remove(&id);
+        trim_map(&mut self.key_uses);
         if let Some(entry) = self.parked.remove(&id) {
+            trim_map(&mut self.parked);
             let lane = &mut self.lanes[entry.lane];
-            lane.live += 1;
             lane.swept += 1;
             lane.queue.push_front(entry);
         }
     }
 
-    /// Discards an entry that has not started, with its outcome.
+    /// Discards an entry that has not started, with its outcome. `at`: where the entry stood
+    /// in the queue of its lane, among the entries that were examined for their age.
     fn discard(
         &mut self,
         mut entry: Box<Entry>,
         reason: UndeliveredReason,
+        at: usize,
         now: Instant,
     ) -> Result<(), CloseReason> {
         let mut result = Ok(());
@@ -729,13 +724,12 @@ impl SenderTask {
                 let l = entry.lane;
                 let query = (rid, key.as_deref());
                 match Self::announce(&self.sender, &mut self.lost, query, l, now, false) {
-                    // In the place of the reply, at the head of its queue: in front of the
-                    // final of the query.
+                    // In the place of the reply: in front of the final of the query, which
+                    // may be queued already.
                     Ok(Some(marker)) => {
                         let lane = &mut self.lanes[l];
-                        lane.live += 1;
+                        lane.queue.insert(at, marker);
                         lane.swept += 1;
-                        lane.queue.push_front(marker);
                     }
                     Ok(None) => {}
                     Err(reason) => result = Err(reason),
@@ -771,8 +765,7 @@ impl SenderTask {
             }
         }
         for lane in self.lanes.iter_mut() {
-            unsent.extend(lane.queue.drain(..).filter(|entry| !entry.dead));
-            lane.live = 0;
+            unsent.extend(std::mem::take(&mut lane.queue));
             lane.swept = 0;
             if let Some(emission) = lane.emitting.take() {
                 // Started: it may have been received in part; it is not reported as unsent.
