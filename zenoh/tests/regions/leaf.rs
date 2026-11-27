@@ -712,14 +712,34 @@ async fn test_regions_leaf_uplink_mixed_interest_denied_by_the_north_remote_is_a
         .await;
 }
 
-/// Two free TCP ports of the loopback interface.
+/// Two free TCP ports of the loopback interface, for listeners that are opened later.
+///
+/// They are taken below the range that the system gives to the sockets that ask for no port
+/// (a connection, a listener on port 0). A port of that range that is free now is often given
+/// to such a socket of another test process before its listener is opened here: "Address
+/// already in use", or a bridge that dials the bridge of another test.
+///
+/// They are also reserved against the other test processes, which take their ports here too:
+/// a UDP socket bound to the same number is kept until the process ends. Two processes that
+/// start together can otherwise take the same ports, and the bridge of one test is admitted
+/// by the cloud router of another.
 fn two_free_ports() -> (u16, u16) {
-    let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let (a, b) = (bind(), bind());
-    (
-        a.local_addr().unwrap().port(),
-        b.local_addr().unwrap().port(),
-    )
+    const FIRST: u32 = 20000;
+    const COUNT: u32 = 10000;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    // the test processes that run at the same time have process ids that are close
+    let free = || loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed) as u32;
+        let port = (FIRST + (std::process::id().wrapping_mul(16).wrapping_add(n)) % COUNT) as u16;
+        let Ok(reservation) = std::net::UdpSocket::bind(("127.0.0.1", port)) else {
+            continue;
+        };
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            std::mem::forget(reservation);
+            break port;
+        }
+    };
+    (free(), free())
 }
 
 /// A leaf bridge with two endpoints that lead north, to cloud routers that are not started yet.
