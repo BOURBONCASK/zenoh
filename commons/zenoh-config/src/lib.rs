@@ -167,15 +167,19 @@ pub struct HandoverLinkConf {
     /// them. All interfaces when empty.
     #[serde(default)]
     pub interfaces: Vec<String>,
-    /// The bytes that messages which fit a batch may hold, for each priority.
+    /// The bytes that messages which fit a batch may hold, for each priority. A message
+    /// holds its encoded bytes and what the sender keeps for it, a few hundred bytes: a
+    /// budget is a bound on memory, and holds fewer small messages than its size divided by
+    /// theirs.
     #[serde(default = "defaults::handover::data_bytes")]
     pub data_bytes: usize,
-    /// The bytes that messages longer than a batch may hold, all priorities together. Also
-    /// the largest message that the link takes.
+    /// The bytes that messages longer than a batch may hold, all priorities together. The
+    /// largest message that the link takes is a few hundred bytes smaller than this.
     #[serde(default = "defaults::handover::large_bytes")]
     pub large_bytes: usize,
     /// A publication, a query or a reply that has not started to be sent this long after it
-    /// was handed over is dropped. A query is also dropped at the end of its own timeout.
+    /// was handed over is dropped. A query is also dropped at the end of its own timeout,
+    /// counted from when this node routed it, and is sent with the time that it has left.
     /// Default: `congestion_control/block/wait_before_close`.
     pub max_age_ms: Option<u64>,
     /// The bytes kept for declarations, interests and the ends of queries, taken from

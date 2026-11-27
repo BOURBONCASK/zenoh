@@ -711,14 +711,19 @@
           //       link_protocols: ["quic"],
           //       /// The network interfaces of the selected links. All when absent or empty.
           //       interfaces: ["eth0"],
-          //       /// Budget of each priority for messages that fit a batch.
+          //       /// Budget of each priority for messages that fit a batch. A message counts with
+          //       /// its encoded bytes and with what the sender keeps for it (a few hundred
+          //       /// bytes): a budget bounds memory, and holds fewer small messages than its size
+          //       /// divided by theirs.
           //       data_bytes: 262144,
-          //       /// Budget, for all priorities, of messages longer than a batch. Also the largest
-          //       /// message that the link takes.
+          //       /// Budget, for all priorities, of messages longer than a batch. The largest
+          //       /// message that the link takes is a few hundred bytes smaller.
           //       large_bytes: 16777216,
           //       /// A publication, a query or a reply not started after this time is dropped.
-          //       /// A query is also dropped at the end of its own timeout, and forwards the time
-          //       /// that it has left. Default: wait_before_close.
+          //       /// A query is also dropped at the end of its own timeout, counted from when this
+          //       /// node routed it, and is sent with the time that it has left. A query without a
+          //       /// timeout has `queries_default_timeout` here, and is sent with what is left of
+          //       /// that. Default: wait_before_close.
           //       max_age_ms: 5000,
           //       /// Reserve of declarations, interests and finals: what the link always has, and
           //       /// the most it can use.
