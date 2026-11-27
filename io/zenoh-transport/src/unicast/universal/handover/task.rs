@@ -204,7 +204,11 @@ impl SenderTask {
             return self.close(CloseReason::NoProgress);
         }
         let Some(mut batch) = self.batch.take() else {
-            // The link is writing.
+            // The link is writing. What was handed over is sorted meanwhile, so that its
+            // ages are watched.
+            if !self.unclassified.is_empty() {
+                return Step::Again;
+            }
             return Step::Idle(self.deadline());
         };
         batch.clear();

@@ -1020,11 +1020,12 @@ fn the_budgets_count_what_a_sender_holds() {
 
     // The task takes them and sorts them.
     let now = rig.at(0);
-    for _ in 0..msgs.len() / task::QUANTUM + 2 {
-        assert!(matches!(
-            rig.task.as_mut().unwrap().step(now),
-            Step::Idle(_)
-        ));
+    loop {
+        match rig.task.as_mut().unwrap().step(now) {
+            Step::Again => {}
+            Step::Idle(_) => break,
+            _ => panic!("a batch during a write, or the sender closed"),
+        }
     }
     assert_eq!(rig.task.as_ref().unwrap().nodes(), msgs.len() + 1);
     let charged = (rig.used() - used) as isize;
@@ -1424,10 +1425,10 @@ fn a_head_written_again_is_what_the_codec_writes() {
                 .sender
                 .prepare(msg.as_ref(), Some(&lifetime), rig.at(0))
                 .unwrap();
-            let Some(Item::Entry(mut entry)) = prepared.item.pop_front() else {
+            let Some(Item::Entry(entry)) = prepared.item.front_mut() else {
                 panic!("a query is an entry");
             };
-            task::forward_remaining_lifetime(&mut entry, rig.at(waited_ms), default);
+            task::forward_remaining_lifetime(entry, rig.at(waited_ms), default);
 
             let mut expected = request.clone();
             if waited_ms > 0 {
@@ -1443,7 +1444,7 @@ fn a_head_written_again_is_what_the_codec_writes() {
                 bytes,
                 "query {i} after {waited_ms} ms"
             );
-            rig.sender.forget(&entry);
+            drop(prepared);
             assert_eq!(rig.used(), 0);
         }
     }
@@ -1782,7 +1783,7 @@ fn a_commit_after_the_fence_is_refused_and_refunded() {
     assert!(rig.flushed);
     assert!(rig.seen().is_empty());
     // Closed by force.
-    let mut rig = Rig::new(conf);
+    let mut rig = Rig::new(conf.clone());
     let prepared = rig
         .sender
         .prepare(query(4, None).as_ref(), None, at)
@@ -1791,4 +1792,15 @@ fn a_commit_after_the_fence_is_refused_and_refunded() {
     assert_eq!(rig.sender.commit(prepared).err(), Some(Refusal::Closed));
     assert_eq!(rig.pool.in_use(), 0);
     assert_eq!(rig.sender.usage(), Usage::default());
+
+    // A producer that gives a prepared message up gives its reservation back, and the query
+    // among them is not one that waits to be started.
+    let rig = Rig::new(conf);
+    for msg in [put(DATA, 500), query(5, None), declare_key(1)] {
+        let prepared = rig.sender.prepare(msg.as_ref(), None, at).unwrap();
+        assert!(rig.used() > 0);
+        drop(prepared);
+        assert_eq!(rig.sender.usage(), Usage::default());
+    }
+    assert!(rig.sender.stop_requests().is_empty());
 }

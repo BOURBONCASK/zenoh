@@ -87,9 +87,10 @@ pub(crate) const ENTRY_CHARGE: usize =
     // Its place in the queue of its priority, which keeps the room of four times what it
     // holds at most, and in the batch that carries it.
     + 4 * POINTER + 2 * POINTER;
-/// What a table of the task keeps for one of its entries, in entries: a table keeps the room
-/// of four times what it holds at most, a little more than that in its buckets.
-const TABLE: usize = 6;
+/// What a table of the sender keeps for one of its entries, in entries. A table is moved to a
+/// smaller one when it holds less than a quarter of its room: its buckets are at most 4.6
+/// times its entries, and 6.9 times for the moment of the move, when both tables exist.
+const TABLE: usize = 7;
 /// What an ordered set of the task keeps for one of its elements, in elements.
 const ORDERED: usize = 3;
 /// What a message that refers to a key expression id of the sender is charged for the count of
@@ -117,7 +118,7 @@ pub(crate) const COMPLETION_CAPACITY: usize = 1024;
 /// outside every budget: the reports of unsent queries that wait for routing, and the room
 /// that its queues and tables keep when they are empty.
 pub(crate) const SENDER_FIXED: usize =
-    COMPLETION_CAPACITY * size_of::<Undelivered>() + size_of::<Sender>() + 16 * 1024;
+    2 * COMPLETION_CAPACITY * size_of::<Undelivered>() + size_of::<Sender>() + 16 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct HandoverConf {
@@ -492,9 +493,26 @@ struct Intake {
     state: u8,
 }
 
-/// A message that has its reservation and its encoding, not yet handed over.
-pub(crate) struct Prepared {
+/// A message that has its reservation and its encoding, not yet handed over. Dropped without
+/// being handed over, it gives its reservation back.
+pub(crate) struct Prepared<'a> {
+    sender: &'a Sender,
     item: LinkedList<Item>,
+}
+
+impl Drop for Prepared<'_> {
+    fn drop(&mut self) {
+        for item in std::mem::take(&mut self.item) {
+            if let Item::Entry(entry) = item {
+                if let Some(meta) = entry.request.as_ref() {
+                    // Its branch ends with the transport, or by its timeout.
+                    let mut requests = self.sender.requests.lock().unwrap();
+                    requests.waiting.remove(&meta.token);
+                }
+                self.sender.forget(&entry);
+            }
+        }
+    }
 }
 
 /// The part of the sender that routing threads use.
@@ -599,7 +617,7 @@ impl Sender {
         msg: NetworkMessageRef,
         lifetime: Option<&RequestLifetime>,
         now: Instant,
-    ) -> Result<Prepared, Refusal> {
+    ) -> Result<Prepared<'_>, Refusal> {
         if self.state.load(Ordering::Acquire) != OPEN {
             return Err(self.refused(Refusal::Closed));
         }
@@ -765,7 +783,7 @@ impl Sender {
         });
         let mut item = LinkedList::new();
         item.push_back(Item::Entry(entry));
-        Ok(Prepared { item })
+        Ok(Prepared { sender: self, item })
     }
 
     /// The second half of [`Sender::admit`]: hands over, unless the transport was sealed or
@@ -781,15 +799,8 @@ impl Sender {
             self.wake.notify_one();
             return Ok(());
         }
-        for item in prepared.item {
-            if let Item::Entry(entry) = item {
-                if let Some(meta) = entry.request.as_ref() {
-                    // Its branch ends with the transport.
-                    self.requests.lock().unwrap().waiting.remove(&meta.token);
-                }
-                self.forget(&entry);
-            }
-        }
+        // Not handed over: what it holds is given back as it is dropped.
+        drop(prepared);
         Err(self.refused(Refusal::Closed))
     }
 
