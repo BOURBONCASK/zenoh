@@ -19,6 +19,7 @@
 //! [`TestReceiver`]. No test sleeps.
 
 use std::{
+    any::Any,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -1008,9 +1009,11 @@ fn a_query_is_not_started_at_its_branch_expiry() {
     assert_eq!(rig.undelivered(), [(9, UndeliveredReason::Expired)]);
 }
 
-// C2. A query forwards the lifetime it has left when it is started.
+// C2. A query forwards what is left of its routing branch when it is started. The time that
+// passed before the sender got the query (an interceptor, the destinations served before this
+// one) counts like the time it waited here: the branch has one end.
 #[test]
-fn a_query_forwards_its_remaining_lifetime() {
+fn a_query_forwards_what_is_left_of_its_branch() {
     let timeout_of = |rig: &Rig, rid: RequestId| {
         rig.rx
             .delivered
@@ -1021,28 +1024,58 @@ fn a_query_forwards_its_remaining_lifetime() {
             })
             .unwrap()
     };
+    let second = Duration::from_millis(1_000);
     let mut rig = Rig::new(conf());
-    // Sent at once: unchanged.
-    rig.admit_until(&query(1, Some(Duration::from_millis(1_000))), 0, 1_000)
-        .unwrap();
+    // Sent in the millisecond in which its branch was made: as it came, with its timeout or
+    // without one.
+    rig.admit_until(&query(1, Some(second)), 0, 1_000).unwrap();
+    rig.admit_until(&query(2, None), 0, 10_000).unwrap();
     rig.pump(0);
-    assert_eq!(timeout_of(&rig, 1), Some(Duration::from_millis(1_000)));
-    // Sent after 200 ms behind a pending write: 200 ms less.
-    rig.admit(&put(DATA, 900), 0).unwrap();
-    assert!(rig.start_write(0));
-    rig.admit_until(&query(2, Some(Duration::from_millis(1_000))), 0, 1_000)
+    assert_eq!(timeout_of(&rig, 1), Some(second));
+    assert_eq!(timeout_of(&rig, 2), None);
+    // A branch made at 0 with one second to live. Routing hands the query over 800 ms later,
+    // and it waits 100 ms behind a write: 100 ms are left.
+    rig.admit(&put(DATA, 900), 800).unwrap();
+    assert!(rig.start_write(800));
+    rig.admit_until(&query(3, Some(second)), 800, 1_000)
         .unwrap();
-    rig.admit_until(&query(3, None), 0, 1_000).unwrap();
-    rig.complete_write(200);
-    rig.pump(200);
-    assert_eq!(timeout_of(&rig, 2), Some(Duration::from_millis(800)));
-    // A query without a timeout stays without one.
-    assert_eq!(timeout_of(&rig, 3), None);
+    // A query without a timeout has the default one of this node (ten seconds here) from the
+    // moment its branch was made: it carries what is left of that.
+    rig.admit_until(&query(4, None), 800, 10_000).unwrap();
+    rig.complete_write(900);
+    rig.pump(900);
+    assert_eq!(timeout_of(&rig, 3), Some(Duration::from_millis(100)));
+    assert_eq!(timeout_of(&rig, 4), Some(Duration::from_millis(9_100)));
     assert!(rig.rx.errors.is_empty(), "{:?}", rig.rx.errors);
+    assert_eq!(rig.used(), 0);
 }
 
-// C2. Whatever the query, what is sent after a wait is the query itself with its timeout
-// reduced: encoding the head again in front of the unchanged body gives what the codec gives.
+// C2. The timeout a query carries: what is left of its branch in whole milliseconds, rounded
+// up; never longer than it came with; none, for a query that came without one, while less
+// than a millisecond of the default lifetime is used up.
+#[test]
+fn the_forwarded_timeout_is_what_is_left_rounded_up() {
+    let (ms, us) = (Duration::from_millis, Duration::from_micros);
+    let default = ms(10_000);
+    let t0 = Instant::now();
+    let left = |came_with, end: Duration, now: Duration| {
+        task::remaining_lifetime(came_with, t0 + end, t0 + now, default)
+    };
+    assert_eq!(left(Some(ms(1_000)), ms(1_000), ms(0)), Some(ms(1_000)));
+    assert_eq!(left(Some(ms(1_000)), ms(1_000), us(999)), Some(ms(1_000)));
+    assert_eq!(left(Some(ms(1_000)), ms(1_000), us(1_000)), Some(ms(999)));
+    assert_eq!(left(Some(ms(1_000)), ms(1_000), us(1_001)), Some(ms(999)));
+    assert_eq!(left(Some(ms(1_000)), ms(1_000), us(999_500)), Some(ms(1)));
+    assert_eq!(left(Some(ms(1_000)), ms(5_000), ms(0)), Some(ms(1_000)));
+    assert_eq!(left(None, default, ms(0)), None);
+    assert_eq!(left(None, default, us(999)), None);
+    assert_eq!(left(None, default, us(1_000)), Some(ms(9_999)));
+    assert_eq!(left(None, default, ms(9_990)), Some(ms(10)));
+}
+
+// C2. Whatever the query, what is sent after a wait is the query itself with the timeout that
+// its branch has left. The branch was made at 0, the sender got the query at 20 and started it
+// at 50.
 #[test]
 fn a_delayed_query_is_the_same_query_with_less_time() {
     for i in 0..300_u32 {
@@ -1050,8 +1083,10 @@ fn a_delayed_query_is_the_same_query_with_less_time() {
         request.id = i;
         request.ext_qos = ext::QoSType::new(DATA, CongestionControl::Block, false);
         request.ext_timeout = (i % 3 != 0).then(|| Duration::from_millis(10_000 + i as u64));
+        // The end of the branch: its timeout, or the default one of the node (`conf()`).
+        let lifetime_ms = request.ext_timeout.map_or(10_000, |t| t.as_millis() as u64);
         let mut expected = request.clone();
-        expected.ext_timeout = request.ext_timeout.map(|t| t - Duration::from_millis(30));
+        expected.ext_timeout = Some(Duration::from_millis(lifetime_ms - 50));
         let mut rig = Rig::new(HandoverConf {
             data_bytes: 1 << 20,
             ..conf()
@@ -1059,13 +1094,126 @@ fn a_delayed_query_is_the_same_query_with_less_time() {
         rig.admit(&put(DATA, 900), 0).unwrap();
         assert!(rig.start_write(0));
         let msg = NetworkMessage::from(NetworkBody::Request(request));
-        rig.admit_until(&msg, 0, 5_000).unwrap();
-        rig.complete_write(30);
-        rig.pump(30);
+        rig.admit_until(&msg, 20, lifetime_ms).unwrap();
+        rig.complete_write(50);
+        rig.pump(50);
         assert!(rig.rx.errors.is_empty(), "{:?}", rig.rx.errors);
         let (_, delivered) = rig.rx.delivered.last().unwrap();
         assert_eq!(delivered.body, NetworkBody::Request(expected), "query {i}");
+        assert_eq!(rig.used(), 0);
     }
+}
+
+// C2. The head of a query that is written again for another timeout is, byte for byte, what
+// the codec writes for the query with that timeout: with a timeout that is shorter, with one
+// where there was none, and for a query that is sent as it came.
+#[test]
+fn a_head_written_again_is_what_the_codec_writes() {
+    let default = conf().default_query_timeout;
+    for i in 0..300_u32 {
+        let mut request = Request::rand();
+        request.id = i;
+        request.ext_qos = ext::QoSType::new(DATA, CongestionControl::Block, false);
+        request.ext_timeout = (i % 3 != 0).then(|| Duration::from_millis(10_000 + i as u64));
+        let lifetime_ms = request.ext_timeout.map_or(10_000, |t| t.as_millis() as u64);
+        // Started at once, a little later, and when almost nothing is left.
+        for waited_ms in [0, 1 + (i as u64 * 37) % 9_000, lifetime_ms - 1] {
+            let rig = Rig::new(HandoverConf {
+                data_bytes: 1 << 20,
+                ..conf()
+            });
+            let msg = NetworkMessage::from(NetworkBody::Request(request.clone()));
+            let lifetime = RequestLifetime {
+                expiry: rig.at(lifetime_ms),
+                branch: None,
+            };
+            let mut prepared = rig
+                .sender
+                .prepare(msg.as_ref(), Some(&lifetime), rig.at(0))
+                .unwrap();
+            let Some(Item::Entry(mut entry)) = prepared.item.pop_front() else {
+                panic!("a query is an entry");
+            };
+            task::forward_remaining_lifetime(&mut entry, rig.at(waited_ms), default);
+
+            let mut expected = request.clone();
+            if waited_ms > 0 {
+                expected.ext_timeout = Some(Duration::from_millis(lifetime_ms - waited_ms));
+            }
+            let expected = NetworkMessage::from(NetworkBody::Request(expected));
+            let mut bytes = Vec::new();
+            Zenoh080::new()
+                .write(&mut (&mut bytes).writer(), expected.as_ref())
+                .unwrap();
+            assert_eq!(
+                &entry.bytes[entry.skip..],
+                bytes,
+                "query {i} after {waited_ms} ms"
+            );
+            rig.sender.forget(&entry);
+            assert_eq!(rig.used(), 0);
+        }
+    }
+}
+
+// C2. A query whose branch ends before the age limit is given up at that end, by a timer of
+// the sender, wherever it stands in its queue: the sender does not wait for the query to reach
+// the front, nor for the age limit.
+#[test]
+fn a_query_is_given_up_at_the_end_of_its_branch() {
+    let mut rig = Rig::new(conf());
+    rig.admit(&put(DATA, 900), 0).unwrap();
+    assert!(rig.start_write(0));
+    // In front of the query, in the same queue, a publication that is not old.
+    rig.admit(&put(DATA, 10), 0).unwrap();
+    rig.admit(&query(9, Some(Duration::from_millis(50))), 0)
+        .unwrap();
+    let now = rig.at(20);
+    let end = rig.at(50);
+    match rig.task.as_mut().unwrap().step(now) {
+        Step::Idle(Some(deadline)) => assert_eq!(deadline, end),
+        _ => panic!("the sender should wait for the end of the branch of the query"),
+    }
+    assert!(rig.undelivered().is_empty());
+    assert!(!rig.start_write(50));
+    assert_eq!(rig.undelivered(), [(9, UndeliveredReason::Expired)]);
+    // The batch in flight and the publication are what is left.
+    assert_eq!(rig.sender.usage().entries, 2);
+    assert_eq!(rig.task.as_ref().unwrap().nodes(), 2);
+    rig.complete_write(60);
+    rig.pump(60);
+    assert_eq!(
+        rig.seen(),
+        [Seen::Put(DATA, 900, 0), Seen::Put(DATA, 10, 0)]
+    );
+    assert!(rig.undelivered().is_empty());
+    assert_eq!(rig.used(), 0);
+}
+
+// C2. A query every branch of which has ended is not started: the one who asked has its final
+// already, whatever ended the branches.
+#[test]
+fn a_query_that_is_over_is_not_started() {
+    let mut rig = Rig::new(conf());
+    rig.admit(&put(DATA, 900), 0).unwrap();
+    assert!(rig.start_write(0));
+    let pending: Arc<dyn Any + Send + Sync> = Arc::new(());
+    let over: Arc<dyn Any + Send + Sync> = Arc::new(());
+    for (rid, query_of) in [(1, &pending), (2, &over)] {
+        let lifetime = RequestLifetime {
+            expiry: rig.at(1_000),
+            branch: Some(Arc::downgrade(query_of)),
+        };
+        rig.sender
+            .admit(query(rid, None).as_ref(), Some(&lifetime), rig.at(0))
+            .unwrap();
+    }
+    drop(over);
+    rig.complete_write(10);
+    rig.pump(10);
+    assert_eq!(rig.seen(), [Seen::Put(DATA, 900, 0), Seen::Request(1)]);
+    assert_eq!(rig.undelivered(), [(2, UndeliveredReason::Expired)]);
+    assert_eq!(rig.used(), 0);
 }
 
 // C3. When more queries lose replies than can be remembered, the transport is closed: a final

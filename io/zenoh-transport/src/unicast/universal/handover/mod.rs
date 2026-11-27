@@ -40,11 +40,7 @@ use zenoh_buffers::writer::{DidntWrite, HasWriter, Writer};
 use zenoh_codec::{WCodec, Zenoh080};
 use zenoh_protocol::{
     core::{ExprId, Priority, Reliability},
-    network::{
-        DeclareBody, Mapping, NetworkBodyRef, NetworkMessageExt, NetworkMessageRef, Request,
-        RequestId,
-    },
-    zenoh::{Query, RequestBody},
+    network::{DeclareBody, Mapping, NetworkBodyRef, NetworkMessageExt, NetworkMessageRef, RequestId},
 };
 
 use crate::common::{batch::BatchConfig, priority::TransportPriorityTx};
@@ -334,18 +330,32 @@ pub(super) struct Charge {
     pub(super) bytes: usize,
 }
 
-/// What a query needs to be encoded again with the lifetime it has left when it is started.
+/// Room kept in front of an encoded query: its head is written again, in place, when the
+/// query is started with another timeout than it came with, and a timeout takes this much at
+/// most.
+pub(super) const HEAD_ROOM: usize = 12;
+
+/// What a query needs to be sent with the lifetime that its routing branch has left when it is
+/// started.
 pub(super) struct RequestMeta {
-    /// The query without its body.
-    pub(super) head: Request,
-    /// Where the body starts in the encoded bytes of the entry.
+    /// Where the body of the query starts in the bytes of the entry; its head is in front.
     pub(super) body_offset: usize,
+    /// The timeout that the query came with.
+    pub(super) timeout: Option<Duration>,
+    /// The instant at which routing gives the branch up: with the timeout the query came with,
+    /// or with the default one, counted from the moment routing made the branch (from the
+    /// admission, for a query that comes without a branch).
+    pub(super) branch_end: Instant,
     pub(super) branch: Option<Weak<dyn Any + Send + Sync>>,
 }
 
 pub(super) struct Entry {
-    /// The network message, encoded.
+    /// The network message, encoded, from `skip` on.
     pub(super) bytes: Vec<u8>,
+    /// Where the message starts in `bytes` (see [`HEAD_ROOM`]).
+    pub(super) skip: usize,
+    /// The place of the entry in the order in which the task took the entries of its lane.
+    pub(super) seq: u64,
     /// The length of the encoding at admission: what the entry counts for in the queued bytes
     /// of its priority.
     pub(super) queued_len: usize,
@@ -550,29 +560,17 @@ impl Sender {
         // buffer of exactly that length.
         let len = encoded_len(msg);
         let mut bytes_charged = len + ENTRY_CHARGE;
-        let mut request = None;
+        // A query keeps room for another timeout in front of its head, and is charged what
+        // writing its head again needs when it is started: a copy of the head and its key.
+        let mut head = None;
         if let NetworkBodyRef::Request(r) = msg.body {
             let mut counter = Counter(0);
             let _ = Zenoh080::new().write(&mut counter, &r.payload);
-            let head = Request {
-                id: r.id,
-                wire_expr: r.wire_expr.to_owned(),
-                ext_qos: r.ext_qos,
-                ext_tstamp: r.ext_tstamp,
-                ext_nodeid: r.ext_nodeid,
-                ext_target: r.ext_target,
-                ext_budget: r.ext_budget,
-                ext_timeout: r.ext_timeout,
-                ext_ts_stack: r.ext_ts_stack.clone(),
-                payload: RequestBody::Query(Query::default()),
-            };
-            bytes_charged += len.saturating_sub(counter.0);
-            request = Some(Box::new(RequestMeta {
-                head,
-                body_offset: len.saturating_sub(counter.0),
-                branch: branch.clone(),
-            }));
+            let head_len = len.saturating_sub(counter.0);
+            bytes_charged += HEAD_ROOM + 2 * head_len + 16;
+            head = Some(head_len);
         }
+        let room = head.map_or(0, |_| HEAD_ROOM);
         let charge = match self.reserve_for(class, lane, bytes_charged, len) {
             Ok(charge) => charge,
             Err(refusal) => {
@@ -585,9 +583,10 @@ impl Sender {
                 return Err(self.refuse(refusal, class, rid, branch, msg, lane));
             }
         };
-        let mut bytes = Vec::with_capacity(len);
+        let mut bytes = Vec::with_capacity(room + len);
+        bytes.resize(room, 0);
         let mut writer = (&mut bytes).writer();
-        if Zenoh080::new().write(&mut writer, msg).is_err() || bytes.len() != len {
+        if Zenoh080::new().write(&mut writer, msg).is_err() || bytes.len() != room + len {
             // The codec writes into a vector: this cannot fail.
             self.release(&charge);
             give_slot_back(self);
@@ -606,24 +605,33 @@ impl Sender {
             },
             _ => (None, None),
         };
-        let expiry = match class {
-            Class::Reserve => None,
-            Class::Data | Class::Reply => Some(now + self.conf.max_age),
-            Class::Request => {
-                let of_branch = match (lifetime, &msg.body) {
-                    (Some(lifetime), _) => lifetime.expiry,
-                    (None, NetworkBodyRef::Request(r)) => {
-                        now + r.ext_timeout.unwrap_or(self.conf.default_query_timeout)
-                    }
-                    (None, _) => now + self.conf.default_query_timeout,
+        let mut request = None;
+        let expiry = match (class, &msg.body) {
+            (Class::Reserve, _) => None,
+            (Class::Request, NetworkBodyRef::Request(r)) => {
+                // The end of the branch is routing's: the timeout of the query, or the
+                // default one, from the moment routing made the branch. A query that comes
+                // without a branch was made a moment ago.
+                let branch_end = match lifetime {
+                    Some(lifetime) => lifetime.expiry,
+                    None => now + r.ext_timeout.unwrap_or(self.conf.default_query_timeout),
                 };
-                Some(of_branch.min(now + self.conf.max_age))
+                request = Some(Box::new(RequestMeta {
+                    body_offset: room + head.unwrap_or(0),
+                    timeout: r.ext_timeout,
+                    branch_end,
+                    branch: branch.clone(),
+                }));
+                Some(branch_end.min(now + self.conf.max_age))
             }
+            _ => Some(now + self.conf.max_age),
         };
         self.queued[lane].fetch_add(len, Ordering::AcqRel);
         self.entries.fetch_add(1, Ordering::AcqRel);
         let entry = Box::new(Entry {
             bytes,
+            skip: room,
+            seq: 0,
             queued_len: len,
             lane,
             reliability: msg.reliability,

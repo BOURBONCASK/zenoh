@@ -18,7 +18,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet, LinkedList, VecDeque},
     sync::{atomic::Ordering, Arc},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use zenoh_buffers::{
@@ -29,7 +29,7 @@ use zenoh_buffers::{
 use zenoh_codec::{RCodec, WCodec, Zenoh080, Zenoh080Condition};
 use zenoh_protocol::{
     core::{CongestionControl, Encoding, ExprId, Priority, Reliability, WireExpr},
-    network::{ext, NetworkBody, NetworkMessage, NetworkMessageExt, RequestId, Response},
+    network::{ext, NetworkBody, NetworkMessage, NetworkMessageExt, Request, RequestId, Response},
     transport::{
         fragment::{self, FragmentHeader},
         frame::{self, FrameHeader},
@@ -116,6 +116,11 @@ pub(crate) struct SenderTask {
     parked: HashMap<ExprId, Box<Entry>>,
     /// The same by admission: the oldest first.
     parked_ages: BTreeSet<(Instant, ExprId)>,
+    /// The queued queries whose routing branch ends before their age limit, by that end, with
+    /// their place (`seq`) in the queue of their lane: the first is the next to be given up.
+    early: BTreeSet<(Instant, u64, usize)>,
+    /// The next `seq`.
+    taken: u64,
     /// Queries some replies of which were dropped and that have their error reply in front of
     /// their final: they get no second one. A query leaves when its final has been written.
     /// Each holds `LOSS_CHARGE` of the reserve.
@@ -147,6 +152,8 @@ impl SenderTask {
             key_uses: HashMap::new(),
             parked: HashMap::new(),
             parked_ages: BTreeSet::new(),
+            early: BTreeSet::new(),
+            taken: 0,
             lost: HashSet::new(),
             batch: Some(batch),
             flight: Vec::new(),
@@ -315,7 +322,7 @@ impl SenderTask {
     // -- intake --------------------------------------------------------------------------
 
     fn classify(&mut self, item: Item, now: Instant) -> Result<(), CloseReason> {
-        let entry = match item {
+        let mut entry = match item {
             Item::ReplyLost(rid, key, lane) => {
                 self.sender.loss_record_consumed();
                 // The record came with room in the reserve for the query in `lost` and for its
@@ -326,7 +333,7 @@ impl SenderTask {
                 });
                 // The error reply takes the place that the refused reply would have had: in
                 // front of the final of the query, which comes behind.
-                if let Some(marker) = Self::announce(
+                if let Some(mut marker) = Self::announce(
                     &self.sender,
                     &mut self.lost,
                     (rid, key.as_deref()),
@@ -334,14 +341,21 @@ impl SenderTask {
                     now,
                     true,
                 )? {
+                    marker.seq = self.next_seq();
                     self.push_back(marker);
                 }
                 return Ok(());
             }
             Item::Entry(entry) => entry,
         };
+        entry.seq = self.next_seq();
         if self.clock.is_none() {
             self.clock = Some(entry.admitted);
+        }
+        if let (Class::Request, Some(expiry)) = (entry.class, entry.expiry) {
+            if expiry < entry.admitted + self.sender.conf.max_age {
+                self.early.insert((expiry, entry.seq, entry.lane));
+            }
         }
         if let Some(id) = entry.key_use {
             *self.key_uses.entry(id).or_insert(0) += 1;
@@ -370,6 +384,18 @@ impl SenderTask {
 
     fn push_back(&mut self, entry: Box<Entry>) {
         self.lanes[entry.lane].queue.push_back(entry);
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.taken += 1;
+        self.taken
+    }
+
+    /// A query leaves the queue of its lane: it is started, or discarded.
+    fn leaves(&mut self, entry: &Entry) {
+        if let (Class::Request, Some(expiry)) = (entry.class, entry.expiry) {
+            self.early.remove(&(expiry, entry.seq, entry.lane));
+        }
     }
 
     /// A reply of this query, with this key expression, is dropped. Gives the error reply that
@@ -451,6 +477,8 @@ impl SenderTask {
         sender.count_entry(lane, len);
         Ok(Box::new(Entry {
             bytes,
+            skip: 0,
+            seq: 0,
             queued_len: len,
             lane,
             reliability: Reliability::Reliable,
@@ -477,6 +505,36 @@ impl SenderTask {
     fn sweep(&mut self, now: Instant) -> Result<(), CloseReason> {
         let max_age = self.sender.conf.max_age;
         let mut budget = QUANTUM;
+        // The queries whose routing branch has ended: they are given up at that moment, not
+        // at their age limit, wherever they stand in their queue.
+        while budget > 0 {
+            let Some(&(expiry, seq, l)) = self.early.first() else {
+                break;
+            };
+            if expiry > now {
+                break;
+            }
+            self.early.pop_first();
+            budget -= 1;
+            // The entries that were not examined for their age are in the order of `seq`.
+            let lane = &mut self.lanes[l];
+            let (mut low, mut high) = (lane.swept.min(lane.queue.len()), lane.queue.len());
+            while low < high {
+                let middle = low + (high - low) / 2;
+                if lane.queue[middle].seq < seq {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            if lane.queue.get(low).is_some_and(|entry| entry.seq == seq) {
+                if let Some(entry) = lane.queue.remove(low) {
+                    trim(&mut lane.queue);
+                    self.sender.counters.expired.fetch_add(1, Ordering::Relaxed);
+                    self.discard(entry, UndeliveredReason::Expired, 0, now)?;
+                }
+            }
+        }
         for l in 0..self.lanes.len() {
             while budget > 0 {
                 let lane = &mut self.lanes[l];
@@ -540,11 +598,12 @@ impl SenderTask {
                 Class::Reserve => entry.admitted,
                 _ => entry.admitted + conf.max_age,
             });
+        let branch_end = self.early.first().map(|(expiry, _, _)| *expiry);
         let control = self
             .oldest_control()
             .map(|admitted| admitted + conf.control_max_age);
         let close = self.clock.map(|clock| clock + conf.wait_before_close);
-        ages.chain(control).chain(close).min()
+        ages.chain(branch_end).chain(control).chain(close).min()
     }
 
     // -- emission ------------------------------------------------------------------------
@@ -574,29 +633,33 @@ impl SenderTask {
                     break;
                 };
                 budget -= 1;
-                if entry.expiry.is_some_and(|expiry| expiry <= now) {
-                    // Not started in time. For a query this is the last moment at which it
-                    // can still be held back: afterwards it may execute.
+                if entry.expiry.is_some_and(|expiry| expiry <= now) || query_is_over(&entry) {
+                    // Not started in time, or a query that nobody waits for any more. For a
+                    // query this is the last moment at which it can still be held back:
+                    // afterwards it may execute.
                     self.sender.counters.expired.fetch_add(1, Ordering::Relaxed);
                     self.discard(entry, UndeliveredReason::Expired, 0, now)?;
                     continue;
                 }
-                forward_remaining_lifetime(&mut entry, now);
+                forward_remaining_lifetime(&mut entry, now, self.sender.conf.default_query_timeout);
                 let new_frame = frame != Some((l, entry.reliability));
                 if self.write_frame(batch, &entry, new_frame) {
                     frame = Some((l, entry.reliability));
+                    self.leaves(&entry);
                     self.flight.push(entry);
                     continue;
                 }
                 if batch.is_empty() {
                     // Longer than a batch.
+                    self.leaves(&entry);
                     let len = entry.bytes.len();
+                    let offset = entry.skip;
                     let bytes = ZBuf::from(std::mem::take(&mut entry.bytes));
                     self.lanes[l].emitting = Some(Emission {
                         entry,
                         bytes,
                         len,
-                        offset: 0,
+                        offset,
                     });
                     continue;
                 }
@@ -645,7 +708,7 @@ impl SenderTask {
                 return false;
             }
         }
-        if writer.write_exact(&entry.bytes).is_err() {
+        if writer.write_exact(&entry.bytes[entry.skip..]).is_err() {
             writer.rewind(mark);
             if let Some(sn) = taken {
                 let _ = channel.sn.set(sn);
@@ -677,7 +740,7 @@ impl SenderTask {
             more: true,
             sn,
             ext_qos: frame::ext::QoSType::new(priority),
-            ext_first: (emission.offset == 0).then(fragment::ext::First::new),
+            ext_first: (emission.offset == emission.entry.skip).then(fragment::ext::First::new),
             ext_drop: None,
         };
         let mut reader = emission.bytes.reader();
@@ -751,6 +814,7 @@ impl SenderTask {
         now: Instant,
     ) -> Result<(), CloseReason> {
         let mut result = Ok(());
+        self.leaves(&entry);
         match (entry.class, entry.rid) {
             (Class::Request, Some(rid)) => self.sender.report_undelivered(
                 rid,
@@ -768,7 +832,8 @@ impl SenderTask {
                 match Self::announce(&self.sender, &mut self.lost, query, l, now, false) {
                     // In the place of the reply: in front of the final of the query, which
                     // may be queued already.
-                    Ok(Some(marker)) => {
+                    Ok(Some(mut marker)) => {
+                        marker.seq = entry.seq;
                         let lane = &mut self.lanes[l];
                         lane.queue.insert(at, marker);
                         lane.swept += 1;
@@ -832,6 +897,7 @@ impl SenderTask {
             }
         }
         self.parked = HashMap::new();
+        self.early = BTreeSet::new();
         while let Some(entry) = self.flight.pop() {
             // In a batch that was given to the link: not reported as unsent.
             self.sender.forget(&entry);
@@ -901,34 +967,84 @@ fn encoded_reply_key(bytes: &[u8]) -> Option<Box<str>> {
     reply_key(&wire_expr)
 }
 
-/// A query forwards the lifetime it has left when it is started: its head is encoded again
-/// with its timeout reduced by the time it waited here, in front of its unchanged body.
-fn forward_remaining_lifetime(entry: &mut Entry, now: Instant) {
-    let Some(meta) = entry.request.as_mut() else {
+/// True for a query every branch of which has ended: the one who asked has its final, and what
+/// this query would bring back would be dropped.
+fn query_is_over(entry: &Entry) -> bool {
+    entry
+        .request
+        .as_ref()
+        .and_then(|meta| meta.branch.as_ref())
+        .is_some_and(|branch| branch.strong_count() == 0)
+}
+
+/// The timeout that a query carries when it is started at `now`: what is left of its routing
+/// branch, in whole milliseconds, rounded up.
+///
+/// + A query that came with a timeout never carries a longer one, and carries the one it came
+///   with while less than a millisecond of its branch is used up.
+/// + A query that came without a timeout has the default one of this node, from the moment
+///   routing made its branch. It is sent without a timeout, as it came, while less than a
+///   millisecond of that is used up: the next node then gives it its own default. From then
+///   on it carries what is left, like any other.
+pub(super) fn remaining_lifetime(
+    came_with: Option<Duration>,
+    branch_end: Instant,
+    now: Instant,
+    default_timeout: Duration,
+) -> Option<Duration> {
+    let left = branch_end.saturating_duration_since(now);
+    let left = Duration::from_millis(left.as_nanos().div_ceil(1_000_000) as u64);
+    match came_with {
+        Some(timeout) => Some(timeout.min(left)),
+        None => (left < default_timeout).then_some(left),
+    }
+}
+
+/// A query forwards the lifetime that its routing branch has left when it is started. When
+/// that is not the timeout it came with, its head is written again in front of its unchanged
+/// body: decoded from its own bytes, given the new timeout, and encoded by the codec into the
+/// room that the entry keeps for it.
+pub(super) fn forward_remaining_lifetime(entry: &mut Entry, now: Instant, default_timeout: Duration) {
+    let Some(meta) = entry.request.as_ref() else {
         return;
     };
-    let Some(timeout) = meta.head.ext_timeout else {
-        return;
-    };
-    let waited = now.saturating_duration_since(entry.admitted);
-    if waited.as_millis() == 0 {
+    let timeout = remaining_lifetime(meta.timeout, meta.branch_end, now, default_timeout);
+    if timeout == meta.timeout {
         return;
     }
+    let body_offset = meta.body_offset;
+    let Some(head) = entry.bytes.get(entry.skip..body_offset) else {
+        return;
+    };
+    // The head with an empty body is a whole query for the codec.
     let codec = Zenoh080::new();
-    let mut head = Vec::with_capacity(meta.body_offset + 16);
-    meta.head.ext_timeout = Some(timeout.saturating_sub(waited));
-    let encoded = codec.write(&mut (&mut head).writer(), &meta.head).is_ok();
-    meta.head.ext_timeout = Some(timeout);
-    let mut body = Vec::with_capacity(16);
+    let mut scratch = Vec::with_capacity(head.len() + 16);
+    scratch.extend_from_slice(head);
+    let head_len = scratch.len();
     let empty_body = RequestBody::Query(Query::default());
-    if !encoded
-        || codec.write(&mut (&mut body).writer(), &empty_body).is_err()
-        || head.len() < body.len()
+    if codec
+        .write(&mut (&mut scratch).writer(), &empty_body)
+        .is_err()
     {
         return;
     }
-    head.truncate(head.len() - body.len());
-    let body_offset = meta.body_offset;
-    meta.body_offset = head.len();
-    entry.bytes.splice(..body_offset, head);
+    let body_len = scratch.len() - head_len;
+    let decoded: Result<Request, _> = codec.read(&mut scratch.as_slice().reader());
+    let Ok(mut request) = decoded else {
+        tracing::error!("hand-over sender: the head of a query does not decode; sent as it came");
+        return;
+    };
+    request.ext_timeout = timeout;
+    scratch.clear();
+    if codec.write(&mut (&mut scratch).writer(), &request).is_err() || scratch.len() < body_len {
+        return;
+    }
+    scratch.truncate(scratch.len() - body_len);
+    // A timeout takes less than the room in front of the head.
+    let Some(start) = body_offset.checked_sub(scratch.len()) else {
+        tracing::error!("hand-over sender: no room for the head of a query; sent as it came");
+        return;
+    };
+    entry.bytes[start..body_offset].copy_from_slice(&scratch);
+    entry.skip = start;
 }
