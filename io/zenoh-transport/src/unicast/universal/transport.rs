@@ -190,10 +190,7 @@ impl TransportUnicastUniversal {
             // The queries that the sender of this transport held and did not send end here,
             // before the callback learns that the transport is closed.
             if let Some(sender) = self.handover.get() {
-                let undelivered = sender.take_undelivered();
-                if !undelivered.is_empty() {
-                    cb.handle_undelivered(undelivered);
-                }
+                sender.deliver_undelivered(|undelivered| cb.handle_undelivered(undelivered));
             }
             cb.closed();
         }
@@ -318,10 +315,7 @@ impl TransportUnicastUniversal {
         let Some(callback) = self.callback.get().cloned() else {
             return;
         };
-        let undelivered = sender.take_undelivered();
-        if !undelivered.is_empty() {
-            callback.handle_undelivered(undelivered);
-        }
+        sender.deliver_undelivered(|undelivered| callback.handle_undelivered(undelivered));
     }
 
     pub(crate) async fn del_link(&self, link: Link) -> ZResult<()> {

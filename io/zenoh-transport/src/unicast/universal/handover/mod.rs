@@ -534,6 +534,10 @@ pub(crate) struct Sender {
     entries: AtomicUsize,
     block_first: [AtomicBool; Priority::NUM],
     loss_records: AtomicUsize,
+    /// Held while reports are taken and given to the handler of the transport, and by
+    /// [`Sender::stop_requests`]: a report is with the handler, or it is returned there.
+    /// Locked first, before `requests` and `undelivered`.
+    delivery: Mutex<()>,
     /// Locked alone, or inside `requests`.
     undelivered: Mutex<VecDeque<Undelivered>>,
     requests: Mutex<Unstarted>,
@@ -581,6 +585,7 @@ impl Sender {
             entries: AtomicUsize::new(0),
             block_first: Default::default(),
             loss_records: AtomicUsize::new(0),
+            delivery: Mutex::new(()),
             undelivered: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Unstarted::default()),
             requests_stopped: AtomicBool::new(false),
@@ -809,9 +814,11 @@ impl Sender {
     /// and has not started is returned, with the reports that waited to be taken. A query is
     /// either returned here, never to be sent, or it had started, and may execute.
     ///
-    /// Does not wait for the task of the sender, nor for the link. Everything else that was
-    /// handed over is sent as before.
+    /// Does not wait for the task of the sender, nor for the link: only for a report that is
+    /// being given to the handler at this moment, so that it has been handled when this
+    /// returns. Everything else that was handed over is sent as before.
     pub(crate) fn stop_requests(&self) -> Vec<Undelivered> {
+        let _delivery = self.delivery.lock().unwrap();
         let (mut undelivered, waiting) = {
             let mut requests = self.requests.lock().unwrap();
             requests.stopped = true;
@@ -923,6 +930,16 @@ impl Sender {
     }
 
     /// The queries that were not sent since the last call (bounded).
+    /// Gives the reports of unsent queries to `handler`. Whoever stops the queries of this
+    /// sender meanwhile waits until `handler` returns.
+    pub(crate) fn deliver_undelivered(&self, handler: impl FnOnce(Vec<Undelivered>)) {
+        let _delivery = self.delivery.lock().unwrap();
+        let undelivered = self.take_undelivered();
+        if !undelivered.is_empty() {
+            handler(undelivered);
+        }
+    }
+
     pub(crate) fn take_undelivered(&self) -> Vec<Undelivered> {
         // With their room: nothing is kept for reports that have been taken.
         std::mem::take(&mut *self.undelivered.lock().unwrap()).into()

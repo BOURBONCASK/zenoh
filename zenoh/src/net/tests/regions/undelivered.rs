@@ -495,7 +495,7 @@ fn a_face_that_closes_claims_what_its_transport_did_not_start() {
     assert_eq!(error.rid, 1);
     asker.with_messages(|messages| {
         let position = |wanted: &dyn Fn(&super::Message) -> bool| {
-            messages.iter().position(wanted).expect("delivered")
+            messages.iter().position(|m| wanted(m)).expect("delivered")
         };
         let error = position(&|m| matches!(m, super::Message::Response(r) if r.rid == 1));
         let last = position(&|m| matches!(m, super::Message::ResponseFinal(f) if f.rid == 1));

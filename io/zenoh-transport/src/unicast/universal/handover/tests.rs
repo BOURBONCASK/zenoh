@@ -1284,6 +1284,47 @@ fn stopping_the_queries_returns_the_reports_that_waited() {
     assert_eq!(rig.pool.in_use(), 0);
 }
 
+// A report that is being given to the handler of the transport when the queries are stopped
+// has been handled when the stop returns: whoever closes the face afterwards does not end a
+// query whose report is on its way.
+#[test]
+fn stopping_the_queries_waits_for_a_report_that_is_being_handled() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    let rig = Rig::new(conf());
+    while rig.admit(&put(DATA, 900), 0).is_ok() {}
+    while rig.admit(&put(DATA, 1), 0).is_ok() {}
+    // A refused query: its report waits.
+    assert_eq!(rig.admit(&query(3, None), 0), Err(Refusal::LinkBudget));
+    let (enter, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let handled = AtomicBool::new(false);
+    let (delivering, stopping) = (rig.sender.clone(), rig.sender.clone());
+    std::thread::scope(|scope| {
+        let handled = &handled;
+        scope.spawn(move || {
+            delivering.deliver_undelivered(|reports| {
+                assert_eq!(reports.len(), 1);
+                enter.send(()).unwrap();
+                released.recv().unwrap();
+                handled.store(true, Ordering::SeqCst);
+            })
+        });
+        entered.recv().unwrap();
+        let stop = scope.spawn(move || {
+            let stopped = stopping.stop_requests();
+            (stopped.len(), handled.load(Ordering::SeqCst))
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!stop.is_finished(), "the stop did not wait for the handler");
+        release.send(()).unwrap();
+        assert_eq!(stop.join().unwrap(), (0, true));
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Conditions of the second design review
 // ---------------------------------------------------------------------------------------------
