@@ -100,13 +100,24 @@ pub(crate) enum Message {
 /// All messages are stored as [`Message`] variants in arrival order.
 pub(crate) struct RecordingPrimitives {
     messages: Mutex<Vec<Message>>,
+    /// Called with each reply, after it is recorded and on the thread that delivers it: a test
+    /// holds that thread there for as long as it needs.
+    on_response: Mutex<Option<ResponseHook>>,
 }
+
+pub(crate) type ResponseHook = Arc<dyn Fn(&Response) + Send + Sync>;
 
 impl RecordingPrimitives {
     pub(crate) fn new() -> Self {
         Self {
             messages: Mutex::new(Vec::new()),
+            on_response: Mutex::new(None),
         }
+    }
+
+    /// Sets what is called with each reply delivered to this face (see `on_response`).
+    pub(crate) fn on_response(&self, hook: Option<ResponseHook>) {
+        *self.on_response.lock().unwrap() = hook;
     }
 
     pub(crate) fn with_messages<F, T>(&self, f: F) -> T
@@ -443,6 +454,10 @@ impl Primitives for RecordingPrimitives {
             .lock()
             .unwrap()
             .push(Message::Response(msg.clone()));
+        let hook = self.on_response.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(msg);
+        }
     }
 
     fn send_response_final(&self, msg: &mut ResponseFinal) {

@@ -15,7 +15,10 @@
 //! Queries that a transport took from routing and did not send: what routing gives the
 //! transport with a query, and how the branch of the query ends when the transport reports it.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{mpsc, Arc},
+    time::{Duration, Instant},
+};
 
 use zenoh_protocol::{
     core::{Region, WhatAmI},
@@ -388,4 +391,76 @@ fn forced_close_claims_before_the_face_closes() {
     }
     assert_eq!(s.asker_saw(), (vec![QUERY_NOT_DELIVERED.to_string()], 1));
     assert_eq!(s.pending(0), 0);
+}
+
+// A timeout that is running when its branch ends another way does nothing to the query that
+// uses the request id next. The timeout is held on the thread that delivers its error reply:
+// meanwhile the queryable answers the final, and the next query on the face gets the same id.
+// The timeout ends the branch it took, or nothing; never the new one.
+#[test]
+fn a_running_timeout_does_not_end_the_next_query_of_its_request_id() {
+    let s = setup(1);
+    let first = s.ask(1, None).remove(0);
+
+    // The asker holds the thread that delivers the "Timeout" error reply to it.
+    let (reached, at_reply) = mpsc::channel::<()>();
+    let (go_on, resume) = mpsc::channel::<()>();
+    let resume = std::sync::Mutex::new(resume);
+    s.asker.recorder().on_response(Some(Arc::new(move |_| {
+        reached.send(()).unwrap();
+        resume
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the test lets the timeout go on");
+    })));
+    let timeout = std::thread::spawn({
+        let face = &s.owners[0].face;
+        let (tables, state, rid) = (face.tables.clone(), face.state.clone(), first.0);
+        move || run_query_timeout(&tables, &state, rid, response::ext::QoSType::DEFAULT)
+    });
+    at_reply
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the timeout sends its error reply");
+    s.asker.recorder().on_response(None);
+
+    // The branch ends another way while the timeout is held: the final of the queryable, and a
+    // late report of the transport, which finds nothing. Neither sends a second final.
+    s.final_from(0, first.0);
+    assert!(s.claim(0, vec![not_delivered(&first)]).is_empty());
+    assert_eq!(s.pending(0), 0);
+
+    // The next query on the face of the owner gets the same id again.
+    let owner = &s.owners[0].face;
+    get_mut_unchecked(&mut owner.state.clone()).next_qid = first.0.wrapping_sub(1);
+    let second = s.ask(2, None).remove(0);
+    assert_eq!(second.0, first.0, "the request id was not used again");
+    assert_eq!(s.pending(0), 1);
+
+    // The timeout goes on.
+    go_on.send(()).unwrap();
+    timeout.join().unwrap();
+
+    // The second query is still pending, and has received nothing: one error reply and one
+    // final in all, both for the first query.
+    assert_eq!(s.pending(0), 1, "the timeout ended the query that reused its id");
+    assert_eq!(s.asker_saw(), (vec!["Timeout".to_string()], 1));
+    let finals = s.asker.recorder().response_finals();
+    assert_eq!(finals.iter().map(|f| f.rid).collect::<Vec<_>>(), [1]);
+
+    // It ends as any query does.
+    s.final_from(0, second.0);
+    assert_eq!(s.asker_saw(), (vec!["Timeout".to_string()], 2));
+    assert_eq!(s.pending(0), 0);
+}
+
+// A timeout that finds its branch ended says nothing: there is no "Timeout" error reply behind
+// the final of a query.
+#[test]
+fn a_timeout_after_the_final_sends_nothing() {
+    let s = setup(1);
+    let branch = s.ask(1, None).remove(0);
+    s.final_from(0, branch.0);
+    s.timeout(0, branch.0);
+    assert_eq!(s.asker_saw(), (vec![], 1));
 }
