@@ -1171,6 +1171,24 @@ fn a_refusal_asks_nothing_of_the_allocator() {
     assert_eq!(rig.admit(&publication, 0), Err(Refusal::LinkBudget));
     assert_eq!(rig.admit(&question, 0), Err(Refusal::LinkBudget));
     assert_eq!(mark.asked(), 0, "a refusal asked for memory");
+
+    // A refused reply is recorded with its key, in the reserve. When the reserve has no room
+    // for the record, nothing is made for it either: the transport is closed.
+    let conf = conf();
+    let key = "k".repeat(600);
+    let finals = (0..100).map(fin).collect::<Vec<_>>();
+    let answer = reply_on(7, 16, key.into());
+    for rid in 0..100 {
+        if rig.sender.usage().reserve + 600 > conf.reserve_max_bytes {
+            break;
+        }
+        rig.admit(&finals[rid], 0).unwrap();
+    }
+    assert!(rig.sender.usage().reserve + 600 > conf.reserve_max_bytes);
+    let mark = heap::Mark::new();
+    assert_eq!(rig.admit(&answer, 0), Err(Refusal::LinkBudget));
+    assert_eq!(mark.asked(), 0, "a record without room asked for memory");
+    assert_eq!(rig.admit(&publication, 0), Err(Refusal::Closed));
 }
 
 // A control message that a producer has prepared when the sender ends holds its part of the
@@ -1834,6 +1852,35 @@ fn the_oldest_waiting_undeclaration_decides() {
     assert_eq!(rig.closed, None);
     assert!(!rig.start_write(595 + CONTROL_MAX_AGE_MS + 1));
     assert_eq!(rig.closed, Some(CloseReason::ControlAge));
+}
+
+// While the link writes, the task goes on sorting what is handed over, a bounded number of
+// messages at a time: a control message behind many others is watched for its age from the
+// moment it was handed over, not from the end of the write.
+#[test]
+fn what_is_handed_over_during_a_write_is_sorted() {
+    let mut rig = Rig::new(HandoverConf {
+        data_bytes: 256 * 1024,
+        ..conf()
+    });
+    rig.admit(&put(DATA, 900), 0).unwrap();
+    assert!(rig.start_write(0));
+    for _ in 0..4 * task::QUANTUM {
+        rig.admit(&put(DATA, 1), 0).unwrap();
+    }
+    rig.admit(&declare_key(1), 0).unwrap();
+    let now = rig.at(0);
+    let mut steps = 1;
+    while matches!(rig.task.as_mut().unwrap().step(now), Step::Again) {
+        steps += 1;
+    }
+    assert!(steps > 4, "{steps}");
+    // Nothing is left to sort: one step at the age limit of the control message decides.
+    let late = rig.at(CONTROL_MAX_AGE_MS);
+    assert!(matches!(
+        rig.task.as_mut().unwrap().step(late),
+        Step::Close(CloseReason::ControlAge)
+    ));
 }
 
 // C4. While the link writes a batch the sender gives no other one, whatever is handed over
