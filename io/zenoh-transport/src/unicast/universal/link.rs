@@ -249,7 +249,7 @@ impl TransportLinkUnicastUniversal {
                 let (end, task) = handover::run(task, sender.clone(), sink, keep_alive, ct).await;
                 // What was not sent is discarded here, before anyone learns that the task has
                 // ended: the queries among it are reported and can be claimed.
-                task.abort();
+                task.abort_in_steps().await;
                 sender.mark_done();
                 match end {
                     End::Flushed | End::Cancelled => {}

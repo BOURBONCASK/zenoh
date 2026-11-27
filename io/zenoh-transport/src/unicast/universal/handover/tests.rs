@@ -1161,6 +1161,99 @@ fn a_step_does_bounded_work() {
     assert_eq!(rig.rx.put_sizes().len(), 200);
 }
 
+// A batch takes a bounded number of entries, however many fit it: a step is bounded by a
+// number of messages as well as by the bytes of a batch.
+#[test]
+fn a_batch_takes_a_bounded_number_of_entries() {
+    let mut rig = Rig::new(HandoverConf {
+        data_bytes: 256 * 1024,
+        ..conf()
+    });
+    rig.admit(&put(DATA, 900), 0).unwrap();
+    assert!(rig.start_write(0));
+    // More small publications than a step takes, all sorted into their queue while the link
+    // writes; a batch could hold more of them than a step takes.
+    for _ in 0..200 {
+        rig.admit(&put(DATA, 1), 0).unwrap();
+    }
+    for _ in 0..4 {
+        assert!(!rig.start_write(0));
+    }
+    rig.complete_write(0);
+    assert!(rig.start_write(0));
+    assert_eq!(rig.rx.put_sizes().len(), 1 + task::QUANTUM);
+    rig.complete_write(0);
+    rig.pump(0);
+    assert_eq!(rig.rx.put_sizes().len(), 201);
+    assert_eq!(rig.used(), 0);
+}
+
+// A step discards a bounded number of expired messages, however many have expired: what the
+// examination for age leaves is not all discarded by the building of one batch.
+#[test]
+fn a_step_discards_a_bounded_number_of_expired_messages() {
+    let mut rig = Rig::new(HandoverConf {
+        data_bytes: 256 * 1024,
+        ..conf()
+    });
+    rig.admit(&put(DATA, 900), 0).unwrap();
+    assert!(rig.start_write(0));
+    for _ in 0..500 {
+        rig.admit(&put(DATA, 1), 0).unwrap();
+    }
+    for _ in 0..8 {
+        assert!(!rig.start_write(0));
+    }
+    // The link gives the write back when all of them have expired.
+    rig.complete_write(MAX_AGE_MS + 1);
+    let now = rig.at(MAX_AGE_MS + 1);
+    let mut steps = 0;
+    while rig.sender.status().expired < 500 {
+        let before = rig.sender.status().expired;
+        assert!(matches!(
+            rig.task.as_mut().unwrap().step(now),
+            Step::Again | Step::Idle(_)
+        ));
+        let discarded = rig.sender.status().expired - before;
+        assert!(discarded <= 2 * task::QUANTUM, "{discarded} in one step");
+        steps += 1;
+        assert!(steps < 1_000);
+    }
+    assert!(steps >= 500 / (2 * task::QUANTUM));
+    assert_eq!(rig.rx.put_sizes(), [900]);
+    assert_eq!(rig.used(), 0);
+    assert_eq!(rig.task.as_ref().unwrap().nodes(), 0);
+}
+
+// The oldest of the undeclarations that wait decides when the transport is closed for the age
+// of a control message; when it has gone, the next one does.
+#[test]
+fn the_oldest_waiting_undeclaration_decides() {
+    let mut rig = Rig::new(conf());
+    let large = 3 * MTU as usize;
+    rig.admit(&put_key(DATA, large, 7), 0).unwrap();
+    assert!(rig.start_write(0));
+    rig.admit(&undeclare_key(7), 1).unwrap();
+    // A second large message, young enough to be started when the first is through.
+    rig.admit(&put_key(Priority::Background, large, 8), 590)
+        .unwrap();
+    rig.admit(&undeclare_key(8), 595).unwrap();
+    // The first large message is written: the undeclaration of its id goes out.
+    while !rig.seen().contains(&Seen::UndeclareKey(7)) {
+        rig.complete_write(600);
+        assert!(rig.start_write(600));
+    }
+    rig.complete_write(600);
+    // The second large message is being written, and the undeclaration of its id waits.
+    assert!(rig.start_write(600));
+    assert!(!rig.start_write(1 + CONTROL_MAX_AGE_MS + 1));
+    assert_eq!(rig.closed, None);
+    assert!(!rig.start_write(595 + CONTROL_MAX_AGE_MS - 1));
+    assert_eq!(rig.closed, None);
+    assert!(!rig.start_write(595 + CONTROL_MAX_AGE_MS + 1));
+    assert_eq!(rig.closed, Some(CloseReason::ControlAge));
+}
+
 // C4. While the link writes a batch the sender gives no other one, whatever is handed over
 // and whatever time passes; it has given the batch away and cannot change it.
 #[test]

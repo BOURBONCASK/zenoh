@@ -32,8 +32,10 @@ use zenoh_result::{zerror, ZResult};
 use super::{CloseReason, Sender, SenderTask, Step};
 use crate::common::batch::WBatch;
 
-/// Steps without waiting after which the task gives the runtime back to the other links.
-const STEPS_BEFORE_YIELD: usize = 16;
+/// Steps of the sender after which its task gives the worker back to the other links,
+/// whatever is ready: a link that takes every batch at once and has more to send is not
+/// served longer than this in one go.
+pub(crate) const STEPS_BEFORE_YIELD: usize = 16;
 
 /// When the link last took a part of the batch that it is writing.
 pub(crate) struct Progress {
@@ -126,8 +128,20 @@ pub(crate) async fn run<S: Sink>(
     // batch; dropping it means that the connection is given up.
     let mut write: Option<Write<S>> = None;
     let mut last_write = tokio::time::Instant::now();
+    // Every turn of the loop is one step of the sender, and every turn counts, whatever it
+    // found ready: handed-over messages to sort, a batch to build, a write that the link
+    // completed at once. The count is kept across the turns and ends only where the task
+    // gives the worker back.
     let mut steps = 0;
     loop {
+        steps += 1;
+        if steps > STEPS_BEFORE_YIELD {
+            steps = 0;
+            tokio::task::yield_now().await;
+        }
+        if token.is_cancelled() {
+            return (End::Cancelled, task);
+        }
         if let Some(at) = progress.take() {
             task.progressed(at);
         }
@@ -148,17 +162,7 @@ pub(crate) async fn run<S: Sink>(
                 }));
                 continue;
             }
-            Step::Again => {
-                steps += 1;
-                if steps >= STEPS_BEFORE_YIELD {
-                    steps = 0;
-                    tokio::task::yield_now().await;
-                    if token.is_cancelled() {
-                        return (End::Cancelled, task);
-                    }
-                }
-                continue;
-            }
+            Step::Again => continue,
             Step::Idle(deadline) => deadline,
             Step::Close(reason) => return (End::Close(reason), task),
             Step::Flushed => {
@@ -184,7 +188,6 @@ pub(crate) async fn run<S: Sink>(
                 return (end, task);
             }
         };
-        steps = 0;
         let wake_at = deadline.map(tokio::time::Instant::from_std);
         let keep_alive_at = last_write + keep_alive;
         tokio::select! {
@@ -446,6 +449,126 @@ mod tests {
             })
             .count();
         assert_eq!(keep_alives_during_the_first_write, 0);
+    }
+
+    /// A link that takes every batch at once.
+    struct ReadyLink {
+        received: Arc<Mutex<Vec<u8>>>,
+        batches: Arc<AtomicUsize>,
+    }
+
+    impl Sink for ReadyLink {
+        async fn send_batch(&mut self, batch: &mut WBatch, progress: &Progress) -> ZResult<()> {
+            self.batches.fetch_add(1, Ordering::SeqCst);
+            self.received
+                .lock()
+                .unwrap()
+                .extend_from_slice(batch.as_slice());
+            progress.mark();
+            Ok(())
+        }
+
+        async fn send_message(&mut self, _msg: &TransportMessage) -> ZResult<()> {
+            Ok(())
+        }
+    }
+
+    // A link that takes every batch at once, with many batches to send: the task of the
+    // sender gives the worker back after a bounded number of steps, although nothing ever
+    // makes it wait. The task is polled by hand: each poll writes a bounded number of batches
+    // and returns.
+    #[tokio::test]
+    async fn a_link_that_is_always_ready_does_not_keep_the_worker() {
+        const MESSAGES: usize = 100;
+        const SIZE: usize = 40_000;
+        let priorities = (0..Priority::NUM)
+            .map(|_| TransportPriorityTx::make(Bits::from(TransportSn::MAX)).unwrap())
+            .collect::<Vec<_>>();
+        let conf = HandoverConf {
+            data_bytes: 8 << 20,
+            ..conf()
+        };
+        let (sender, task) =
+            Sender::activate(conf, ProcessPool::new(1 << 30), &priorities).unwrap();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let batches = Arc::new(AtomicUsize::new(0));
+        let link = ReadyLink {
+            received: received.clone(),
+            batches: batches.clone(),
+        };
+        // One batch for each message.
+        let now = Instant::now();
+        for _ in 0..MESSAGES {
+            sender.admit(put(SIZE).as_ref(), None, now).unwrap();
+        }
+        let token = CancellationToken::new();
+        let mut run = std::pin::pin!(run(
+            task,
+            sender.clone(),
+            link,
+            Duration::from_secs(3600),
+            token.clone(),
+        ));
+        let mut polls = 0;
+        let mut written = 0;
+        while written < MESSAGES {
+            let poll =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(run.as_mut().poll(cx))).await;
+            assert!(poll.is_pending());
+            polls += 1;
+            let so_far = batches.load(Ordering::SeqCst);
+            assert!(
+                so_far - written <= STEPS_BEFORE_YIELD,
+                "{} batches written in one poll",
+                so_far - written
+            );
+            written = so_far;
+            assert!(polls < 100 * MESSAGES, "the task makes no progress");
+        }
+        assert!(polls >= MESSAGES / STEPS_BEFORE_YIELD, "{polls}");
+        let mut rx = TestReceiver::new(Bits::from(TransportSn::MAX), true);
+        rx.read(&received.lock().unwrap());
+        assert!(rx.errors.is_empty(), "{:?}", rx.errors);
+        assert_eq!(rx.put_sizes(), vec![SIZE; MESSAGES]);
+        token.cancel();
+        let (end, _task) = run.await;
+        assert!(matches!(end, End::Cancelled));
+    }
+
+    // When the sender ends with much in its queues, it discards a bounded number of entries
+    // at a time and gives the worker back in between; nothing is admitted from the first
+    // moment on, and everything is given back at the end.
+    #[tokio::test]
+    async fn a_sender_that_ends_discards_in_bounded_steps() {
+        const MESSAGES: usize = 1_000;
+        let priorities = (0..Priority::NUM)
+            .map(|_| TransportPriorityTx::make(Bits::from(TransportSn::MAX)).unwrap())
+            .collect::<Vec<_>>();
+        let pool = ProcessPool::new(1 << 30);
+        let (sender, task) = Sender::activate(conf(), pool.clone(), &priorities).unwrap();
+        let now = Instant::now();
+        for _ in 0..MESSAGES {
+            sender.admit(put(8).as_ref(), None, now).unwrap();
+        }
+        let mut abort = std::pin::pin!(task.abort_in_steps());
+        let mut polls = 0;
+        let mut discarded = 0;
+        loop {
+            let poll =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(abort.as_mut().poll(cx))).await;
+            polls += 1;
+            assert_eq!(sender.admit(put(8).as_ref(), None, now).ok(), None);
+            let so_far = sender.status().discarded_at_close;
+            assert!(so_far - discarded <= crate::unicast::universal::handover::task::QUANTUM);
+            discarded = so_far;
+            if poll.is_ready() {
+                break;
+            }
+            assert!(polls < 100 * MESSAGES);
+        }
+        assert_eq!(discarded, MESSAGES);
+        assert!(polls >= MESSAGES / crate::unicast::universal::handover::task::QUANTUM);
+        assert_eq!(pool.in_use(), 0);
     }
 
     struct Slow {

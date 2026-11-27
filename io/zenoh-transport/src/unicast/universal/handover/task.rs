@@ -16,7 +16,7 @@
 //! fragments, ages and the decision to close.
 
 use std::{
-    collections::{HashMap, HashSet, LinkedList, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, LinkedList, VecDeque},
     sync::{atomic::Ordering, Arc},
     time::Instant,
 };
@@ -46,7 +46,8 @@ use crate::common::{
     priority::TransportPriorityTx,
 };
 
-/// Entries classified, and entries examined for their age, in one step at most.
+/// What one step does at most: entries sorted into the queues, entries examined for their
+/// age, entries taken for a batch, and entries discarded when the sender ends.
 pub(crate) const QUANTUM: usize = 64;
 
 /// What the task of the sender does next.
@@ -113,6 +114,8 @@ pub(crate) struct SenderTask {
     key_uses: HashMap<ExprId, u32>,
     /// Undeclarations that wait for the last use of their id.
     parked: HashMap<ExprId, Box<Entry>>,
+    /// The same by admission: the oldest first.
+    parked_ages: BTreeSet<(Instant, ExprId)>,
     /// Queries some replies of which were dropped and that have their error reply in front of
     /// their final: they get no second one. A query leaves when its final has been written.
     /// Each holds `LOSS_CHARGE` of the reserve.
@@ -127,6 +130,8 @@ pub(crate) struct SenderTask {
     /// period counts from here. `None` when nothing is pending.
     clock: Option<Instant>,
     closed: Option<CloseReason>,
+    /// Nothing is admitted any more, and what was handed over is all with the task.
+    intake_closed: bool,
     torn_down: bool,
 }
 
@@ -141,17 +146,20 @@ impl SenderTask {
             lanes: (0..lanes).map(|_| Lane::default()).collect(),
             key_uses: HashMap::new(),
             parked: HashMap::new(),
+            parked_ages: BTreeSet::new(),
             lost: HashSet::new(),
             batch: Some(batch),
             flight: Vec::new(),
             clock: None,
             closed: None,
+            intake_closed: false,
             torn_down: false,
         }
     }
 
     /// One bounded amount of work: sorts at most [`QUANTUM`] handed-over entries, examines at
-    /// most [`QUANTUM`] entries for their age, builds at most one batch.
+    /// most [`QUANTUM`] entries for their age, takes at most [`QUANTUM`] entries for one batch
+    /// (or out of its way, when they have expired).
     pub(crate) fn step(&mut self, now: Instant) -> Step {
         if let Some(reason) = self.closed {
             return Step::Close(reason);
@@ -193,15 +201,18 @@ impl SenderTask {
             return Step::Idle(self.deadline());
         };
         batch.clear();
-        if let Err(reason) = self.build(&mut batch, now) {
-            self.batch = Some(batch);
-            return self.close(reason);
-        }
+        let more = match self.build(&mut batch, now) {
+            Ok(more) => more,
+            Err(reason) => {
+                self.batch = Some(batch);
+                return self.close(reason);
+            }
+        };
         if !batch.is_empty() {
             return Step::Write(batch);
         }
         self.batch = Some(batch);
-        if !self.unclassified.is_empty() {
+        if more || !self.unclassified.is_empty() {
             return Step::Again;
         }
         if !self.pending() {
@@ -241,7 +252,16 @@ impl SenderTask {
     /// Forced close: discards everything, reports the queries that were not started, and gives
     /// every reservation back, the minimum reserve of the link included.
     pub(crate) fn abort(mut self) {
-        self.teardown();
+        self.teardown(usize::MAX);
+    }
+
+    /// [`SenderTask::abort`] for the task of the sender: a bounded number of entries at a
+    /// time, and the worker is given back to the other links in between. Nothing is admitted
+    /// from the first moment on.
+    pub(crate) async fn abort_in_steps(mut self) {
+        while !self.teardown(QUANTUM) {
+            tokio::task::yield_now().await;
+        }
     }
 
     /// True while something handed over has not been written.
@@ -268,10 +288,20 @@ impl SenderTask {
                 .sum::<usize>()
     }
 
+    /// The decision to close. Nothing is admitted from here on; what the sender holds is
+    /// discarded when its task ends ([`SenderTask::abort_in_steps`]), not in this step.
     fn close(&mut self, reason: CloseReason) -> Step {
         self.closed = Some(reason);
-        self.teardown();
+        self.close_intake();
         Step::Close(reason)
+    }
+
+    fn close_intake(&mut self) {
+        if !self.intake_closed {
+            self.intake_closed = true;
+            let mut rest = self.sender.close_intake();
+            self.unclassified.append(&mut rest);
+        }
     }
 
     fn priority_of(&self, lane: usize) -> Priority {
@@ -329,6 +359,7 @@ impl SenderTask {
             if self.key_uses.get(&id).is_some_and(|uses| *uses > 0)
                 && !self.parked.contains_key(&id)
             {
+                self.parked_ages.insert((entry.admitted, id));
                 self.parked.insert(id, entry);
                 return Ok(());
             }
@@ -477,7 +508,7 @@ impl SenderTask {
     /// The admission of the oldest control message that has not started: the head of the
     /// Control lane, or a parked undeclaration.
     fn oldest_control(&self) -> Option<Instant> {
-        let parked = self.parked.values().map(|entry| entry.admitted).min();
+        let parked = self.parked_ages.first().map(|(admitted, _)| *admitted);
         let head = self
             .sender
             .conf
@@ -519,9 +550,12 @@ impl SenderTask {
     // -- emission ------------------------------------------------------------------------
 
     /// Fills the batch: from the highest priority downwards, whole messages as frames while
-    /// they fit; a message longer than a batch as fragments, one batch each.
-    fn build(&mut self, batch: &mut WBatch, now: Instant) -> Result<(), CloseReason> {
+    /// they fit; a message longer than a batch as fragments, one batch each. Takes at most
+    /// [`QUANTUM`] entries, those that it discards for their age included: `Ok(true)` when it
+    /// stopped there with more in the queues.
+    fn build(&mut self, batch: &mut WBatch, now: Instant) -> Result<bool, CloseReason> {
         let mut frame: Option<(usize, Reliability)> = None;
+        let mut budget = QUANTUM;
         'lanes: for l in 0..self.lanes.len() {
             loop {
                 if self.lanes[l].emitting.is_some() {
@@ -530,9 +564,16 @@ impl SenderTask {
                     }
                     break 'lanes;
                 }
+                if budget == 0 {
+                    if self.lanes[l].queue.is_empty() {
+                        break;
+                    }
+                    return Ok(true);
+                }
                 let Some((mut entry, swept)) = self.pop(l) else {
                     break;
                 };
+                budget -= 1;
                 if entry.expiry.is_some_and(|expiry| expiry <= now) {
                     // Not started in time. For a query this is the last moment at which it
                     // can still be held back: afterwards it may execute.
@@ -566,7 +607,7 @@ impl SenderTask {
                 break 'lanes;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// The next entry of a lane, and whether it had been examined for its age.
@@ -692,6 +733,7 @@ impl SenderTask {
         self.key_uses.remove(&id);
         trim_map(&mut self.key_uses);
         if let Some(entry) = self.parked.remove(&id) {
+            self.parked_ages.remove(&(entry.admitted, id));
             trim_map(&mut self.parked);
             let lane = &mut self.lanes[entry.lane];
             lane.swept += 1;
@@ -742,19 +784,16 @@ impl SenderTask {
     }
 
     /// Ends the sender: nothing is admitted any more; what was not started is discarded (the
-    /// queries are reported); every reservation is given back. Runs once.
-    fn teardown(&mut self) {
+    /// queries are reported); every reservation is given back. Discards at most `budget`
+    /// entries in one call: `false` when more is left for the next call. Ends once.
+    fn teardown(&mut self, mut budget: usize) -> bool {
         if self.torn_down {
-            return;
+            return true;
         }
-        self.torn_down = true;
-        let mut rest = self.sender.close_intake();
-        self.unclassified.append(&mut rest);
-        let counters = &self.sender.counters;
-        let mut unsent = Vec::new();
-        for item in std::mem::take(&mut self.unclassified) {
+        self.close_intake();
+        while let Some(item) = self.unclassified.pop_front() {
             match item {
-                Item::Entry(entry) => unsent.push(entry),
+                Item::Entry(entry) => self.discard_at_close(entry),
                 Item::ReplyLost(_, key, _) => {
                     self.sender.loss_record_consumed();
                     self.sender.release(&Charge {
@@ -763,46 +802,81 @@ impl SenderTask {
                     });
                 }
             }
+            budget -= 1;
+            if budget == 0 {
+                return false;
+            }
         }
-        for lane in self.lanes.iter_mut() {
-            unsent.extend(std::mem::take(&mut lane.queue));
-            lane.swept = 0;
-            if let Some(emission) = lane.emitting.take() {
+        for l in 0..self.lanes.len() {
+            if let Some(emission) = self.lanes[l].emitting.take() {
                 // Started: it may have been received in part; it is not reported as unsent.
                 self.sender.forget(&emission.entry);
             }
-        }
-        unsent.extend(self.parked.drain().map(|(_, entry)| entry));
-        for mut entry in unsent {
-            counters.discarded_at_close.fetch_add(1, Ordering::Relaxed);
-            if let (Class::Request, Some(rid)) = (entry.class, entry.rid) {
-                self.sender.report_undelivered(
-                    rid,
-                    UndeliveredReason::NotDelivered,
-                    entry.request.take().and_then(|meta| meta.branch),
-                );
+            self.lanes[l].swept = 0;
+            while let Some(entry) = self.lanes[l].queue.pop_front() {
+                self.discard_at_close(entry);
+                budget -= 1;
+                if budget == 0 {
+                    return false;
+                }
             }
-            self.sender.forget(&entry);
+            self.lanes[l].queue = VecDeque::new();
         }
-        for entry in std::mem::take(&mut self.flight) {
-            self.sender.forget(&entry);
+        while let Some((_, id)) = self.parked_ages.pop_first() {
+            if let Some(entry) = self.parked.remove(&id) {
+                self.discard_at_close(entry);
+            }
+            budget -= 1;
+            if budget == 0 {
+                return false;
+            }
         }
+        self.parked = HashMap::new();
+        while let Some(entry) = self.flight.pop() {
+            // In a batch that was given to the link: not reported as unsent.
+            self.sender.forget(&entry);
+            budget -= 1;
+            if budget == 0 {
+                return false;
+            }
+        }
+        self.flight = Vec::new();
+        // At most `LOSS_CAPACITY` of them.
         for _ in self.lost.drain() {
             self.sender.release(&Charge {
                 kind: PoolKind::Reserve,
                 bytes: LOSS_CHARGE,
             });
         }
-        self.key_uses.clear();
+        self.lost = HashSet::new();
+        self.key_uses = HashMap::new();
+        self.torn_down = true;
         self.sender.release_minimum();
         self.sender.wake.notify_one();
         self.sender.completion_wake.notify_one();
+        true
+    }
+
+    /// Discards an entry that was not started when the sender ends; a query is reported.
+    fn discard_at_close(&mut self, mut entry: Box<Entry>) {
+        self.sender
+            .counters
+            .discarded_at_close
+            .fetch_add(1, Ordering::Relaxed);
+        if let (Class::Request, Some(rid)) = (entry.class, entry.rid) {
+            self.sender.report_undelivered(
+                rid,
+                UndeliveredReason::NotDelivered,
+                entry.request.take().and_then(|meta| meta.branch),
+            );
+        }
+        self.sender.forget(&entry);
     }
 }
 
 impl Drop for SenderTask {
     fn drop(&mut self) {
-        self.teardown();
+        self.teardown(usize::MAX);
     }
 }
 
