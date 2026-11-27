@@ -296,6 +296,9 @@ mod tests {
         messages: Arc<Mutex<Vec<TransportMessage>>>,
         /// What a second way to the peer receives, if the link has one.
         beside: Option<Arc<Mutex<Vec<TransportMessage>>>>,
+        /// The second way takes nothing: a message written there is never through.
+        beside_stuck: bool,
+        stuck: bool,
     }
 
     impl Sink for PiecewiseLink {
@@ -316,10 +319,15 @@ mod tests {
                 batches: Arc::new(AtomicUsize::new(0)),
                 messages: messages.clone(),
                 beside: None,
+                beside_stuck: false,
+                stuck: self.beside_stuck,
             })
         }
 
         async fn send_message(&mut self, msg: &TransportMessage) -> ZResult<()> {
+            if self.stuck {
+                std::future::pending::<()>().await;
+            }
             self.messages.lock().unwrap().push(msg.clone());
             Ok(())
         }
@@ -384,6 +392,8 @@ mod tests {
             batches: batches.clone(),
             messages: messages.clone(),
             beside: None,
+            beside_stuck: false,
+            stuck: false,
         };
         let token = CancellationToken::new();
         let run = tokio::spawn(run(
@@ -582,6 +592,16 @@ mod tests {
     /// A link with a second way to the peer, a short close period and a batch of `size`
     /// bytes that it has started to write.
     async fn slow(size: usize, wait_before_close: Duration, keep_alive: Duration) -> Slow {
+        slow_beside(size, wait_before_close, keep_alive, false).await
+    }
+
+    /// `beside_stuck`: the second way takes nothing.
+    async fn slow_beside(
+        size: usize,
+        wait_before_close: Duration,
+        keep_alive: Duration,
+        beside_stuck: bool,
+    ) -> Slow {
         let priorities = (0..Priority::NUM)
             .map(|_| TransportPriorityTx::make(Bits::from(TransportSn::MAX)).unwrap())
             .collect::<Vec<_>>();
@@ -601,6 +621,8 @@ mod tests {
             batches: batches.clone(),
             messages: Arc::new(Mutex::new(Vec::new())),
             beside: Some(beside.clone()),
+            beside_stuck,
+            stuck: false,
         };
         let run = tokio::spawn(run(
             task,
@@ -678,5 +700,39 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(end, End::Flushed));
+    }
+    // A KeepAlive that the second way never takes holds nothing and decides nothing: the
+    // batch beside it goes through, the next ones too, and a link that stops taking batches
+    // is closed after the close period, not after a keep-alive interval.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_keep_alive_that_is_never_written_decides_nothing() {
+        let close = Duration::from_millis(600);
+        let slow = slow_beside(400, close, Duration::from_millis(5), true).await;
+        // Many keep-alive intervals: the KeepAlive is on its way, and stays there.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(slow.beside.lock().unwrap().is_empty());
+        assert!(!slow.run.is_finished(), "a KeepAlive closed the link");
+        // The batch goes through, and another one after it.
+        slow.pieces.add_permits(1 << 10);
+        slow.sender
+            .admit(put(100).as_ref(), None, Instant::now())
+            .unwrap();
+        until("both batches are through", || {
+            slow.sender.usage() == Default::default()
+        })
+        .await;
+        assert!(slow.received.lock().unwrap().len() > 500);
+        // The link takes nothing more.
+        slow.pieces.forget_permits(1 << 10);
+        let stopped = Instant::now();
+        slow.sender
+            .admit(put(100).as_ref(), None, Instant::now())
+            .unwrap();
+        let (end, _task) = tokio::time::timeout(TIMEOUT, slow.run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(end, End::Close(CloseReason::NoProgress)));
+        assert!(stopped.elapsed() >= close - Duration::from_millis(40));
     }
 }

@@ -646,15 +646,17 @@ async fn an_orderly_close_writes_what_was_scheduled() {
     pair.close().await;
 }
 
-// A link that a rule selects and that the sender does not support is refused when it is
-// added, and counted: it never runs on the queues that the rule was meant to replace.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_selected_link_without_qos_is_refused() {
+/// A manager with [`rule`] opens a transport to a listener, both with QoS as `qos` and `links`
+/// links for a transport, through an endpoint with `metadata`. The link is selected by the
+/// rule and must be refused for `reason`, once, and for nothing else; no transport is made,
+/// and nothing of the process pool stays taken.
+async fn refused(qos: bool, links: usize, metadata: &str, reason: &str) {
     zenoh_util::init_log_from_env_or("error");
     let events = Arc::new(Events::default());
     let unicast = || {
         TransportManagerBuilderUnicast::default()
-            .qos(false)
+            .qos(qos)
+            .max_links(links)
             .lease(LEASE)
             .keep_alive(KEEP_ALIVE)
     };
@@ -665,7 +667,7 @@ async fn a_selected_link_without_qos_is_refused() {
         .build_test(Arc::new(Handler(events.clone())))
         .unwrap();
     let port = listen(&listener).await;
-    let endpoint: EndPoint = format!("tcp/127.0.0.1:{port}").parse().unwrap();
+    let endpoint: EndPoint = format!("tcp/127.0.0.1:{port}{metadata}").parse().unwrap();
     let rules = HandoverRules::new(
         64 * 1024 * 1024,
         &[rule()],
@@ -683,13 +685,42 @@ async fn a_selected_link_without_qos_is_refused() {
     let res = tokio::time::timeout(TIMEOUT, connector.open_transport_unicast(endpoint))
         .await
         .unwrap();
-    assert!(res.is_err());
+    assert!(res.is_err(), "{metadata}: the link was taken");
     assert!(connector.get_transports_unicast().await.is_empty());
     assert_eq!(
-        rules.refusals().find(|(reason, _)| *reason == "qos"),
-        Some(("qos", 1))
+        rules
+            .refusals()
+            .filter(|(_, count)| *count > 0)
+            .collect::<Vec<_>>(),
+        [(reason, 1)]
     );
     assert_eq!(rules.pool_usage().0, 0);
     let _ = tokio::time::timeout(TIMEOUT, connector.close()).await;
     let _ = tokio::time::timeout(TIMEOUT, listener.close()).await;
+}
+
+// A link that a rule selects is the one carrier of everything its transport sends, with the
+// priorities in its frames. Where that cannot hold, the link is refused and the transport is
+// not opened: it is never opened with the queue that the rule replaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_selected_link_without_qos_is_refused() {
+    refused(false, 1, "", "qos").await;
+}
+
+// A link that carries a range of priorities only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_selected_link_for_a_range_of_priorities_is_refused() {
+    refused(true, 1, "?prio=1-7", "carrier").await;
+}
+
+// A link that carries one reliability only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_selected_link_for_one_reliability_is_refused() {
+    refused(true, 1, "?rel=1", "carrier").await;
+}
+
+// A transport that may have several links.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_selected_link_of_a_transport_with_several_links_is_refused() {
+    refused(true, 2, "", "multilink").await;
 }
