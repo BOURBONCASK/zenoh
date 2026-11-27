@@ -347,6 +347,38 @@ impl Default for TransportManagerBuilderUnicast {
 /*************************************/
 /*         TRANSPORT MANAGER         */
 /*************************************/
+/// Closes a transport that is registered and whose initialisation does not reach its end, see
+/// [`TransportManager::init_new_transport_unicast`].
+struct CloseIfAbandoned {
+    transport: Option<Arc<dyn TransportUnicastTrait>>,
+    /// The initialisation returns an error: the caller closes the transport as well (closing
+    /// twice is harmless), unless it is dropped before it does.
+    failed: bool,
+}
+
+impl Drop for CloseIfAbandoned {
+    fn drop(&mut self) {
+        let Some(transport) = self.transport.take() else {
+            return;
+        };
+        if !self.failed {
+            tracing::warn!(
+                "The initialisation of the transport with {} was abandoned before its end (the \
+                 open or accept timeout expired meanwhile): closing the transport",
+                transport.get_zid()
+            );
+        }
+        // NOTE: spawned, since the future that would await it is the one being dropped, on
+        //       the runtime that was running it. Without a runtime there is nothing left to
+        //       close the transport with: the process is ending.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = transport.close(close::reason::GENERIC).await;
+            });
+        }
+    }
+}
+
 impl TransportManager {
     pub fn config_unicast() -> TransportManagerBuilderUnicast {
         TransportManagerBuilderUnicast::default()
@@ -745,21 +777,32 @@ impl TransportManager {
         guard.insert(config.zid, t.clone());
         drop(guard);
 
+        // NOTE: from here to `start_rx()` the transport is registered, sends (keep-alives
+        //       included, so its peer keeps it) and may have its handler, but reads nothing.
+        //       This future must not be left there: the caller runs it under the open or the
+        //       accept timeout, and `new_unicast()` below is a synchronous call that may
+        //       return after that timeout has expired, in which case the future is dropped at
+        //       the next `await`. The transport is then closed, as after an error.
+        let mut abandoned = CloseIfAbandoned {
+            transport: Some(t.clone()),
+            failed: false,
+        };
+
         start_tx();
 
         // Notify manager's interface that there is a new transport
-        transport_error!(
-            self.notify_new_transport_unicast(&t),
-            close::reason::GENERIC
-        );
+        let notified = self.notify_new_transport_unicast(&t);
+        abandoned.failed = notified.is_err();
+        transport_error!(notified, close::reason::GENERIC);
 
         // Notify transport's callback interface that there is a new link
-        transport_error!(
-            Self::notify_new_link_unicast(&t, c_link).await,
-            close::reason::GENERIC
-        );
+        let notified = Self::notify_new_link_unicast(&t, c_link).await;
+        abandoned.failed = notified.is_err();
+        transport_error!(notified, close::reason::GENERIC);
 
         start_rx();
+
+        abandoned.transport = None;
 
         drop(add_link_guard);
 
