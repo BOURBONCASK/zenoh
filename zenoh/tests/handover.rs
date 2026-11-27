@@ -597,7 +597,37 @@ async fn a_query_that_expires_on_a_stalled_uplink_ends_with_an_error_reply() {
 // learns it: an error reply in front of the end of the query. The queryable is not held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replies_dropped_on_a_stalled_uplink_are_announced() {
-    let pair = pair(r#"{ link_protocols: ["tcp"], data_bytes: 2097152 }"#, &[]).await;
+    dropped_replies_are_announced(&[], false).await;
+}
+
+// The same behind access control: the router that the announcement passes on its way to the
+// one who asked lets nothing through but queries and replies on the keys of this queryable.
+// The announcement has the key of the reply that it stands for, and passes where that reply
+// would have passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replies_dropped_on_a_stalled_uplink_are_announced_through_access_control() {
+    let access_control = r#"{
+        enabled: true,
+        default_permission: "deny",
+        rules: [{
+            id: "replies",
+            messages: ["query", "reply", "declare_queryable"],
+            flows: ["egress", "ingress"],
+            permission: "allow",
+            key_exprs: ["ns/r/**", "ns/known/**"],
+        }],
+        subjects: [{ id: "everyone" }],
+        policies: [{ rules: ["replies"], subjects: ["everyone"] }],
+    }"#;
+    dropped_replies_are_announced(&[("access_control", access_control.to_string())], true).await;
+}
+
+async fn dropped_replies_are_announced(cloud_changes: &[(&str, String)], access_control: bool) {
+    let pair = pair(
+        r#"{ link_protocols: ["tcp"], data_bytes: 2097152 }"#,
+        cloud_changes,
+    )
+    .await;
     const REPLIES: u64 = 300;
     let answered = Arc::new(AtomicUsize::new(0));
     let done = answered.clone();
@@ -615,7 +645,14 @@ async fn replies_dropped_on_a_stalled_uplink_are_announced() {
         .background()
         .await
         .unwrap();
-    // A second queryable, declared after the first: when the cloud knows it, it knows both.
+    // A queryable on keys that the access control, where there is one, lets nothing pass for.
+    pair.robot
+        .declare_queryable("ns/denied/**")
+        .callback(|query| query.reply(query.key_expr(), payload(9, 8)).wait().unwrap())
+        .background()
+        .await
+        .unwrap();
+    // Another queryable, declared after these: when the cloud knows it, it knows them all.
     pair.robot
         .declare_queryable("ns/known/**")
         .callback(|query| query.reply(query.key_expr(), payload(7, 8)).wait().unwrap())
@@ -629,6 +666,13 @@ async fn replies_dropped_on_a_stalled_uplink_are_announced() {
     while ask(&asker, "known/x", Priority::Data).await != [Ok(7)] {
         assert!(start.elapsed() < TIMEOUT, "no route for ns/known/**");
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The access control is in force: nothing comes back on a key that it does not allow.
+    let denied = ask(&asker, "denied/x", Priority::Data).await;
+    if access_control {
+        assert_eq!(denied, []);
+    } else {
+        assert_eq!(denied, [Ok(9)]);
     }
     let before = answered.load(Ordering::SeqCst);
 
