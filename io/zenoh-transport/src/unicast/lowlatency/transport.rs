@@ -149,6 +149,8 @@ impl TransportUnicastLowlatency {
         // We also drop the status_guard, to avoid deadlock due to different lock acquisition order in init_existing_transport unicast.
         // The lock is no longer needed at this point, as we have already marked the transport as not alive and taken the callback to notify it of the closure.
         drop(status_guard);
+        #[cfg(feature = "test")]
+        crate::unicast::test_helpers::unregistration_gate(&self.manager.config.zid).await;
         // The deletion may run on any clone of this transport (the tasks of the link hold
         // clones), and more than once: unregister this transport only, not a newer one with
         // the same peer.
