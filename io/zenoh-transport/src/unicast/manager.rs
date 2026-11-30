@@ -42,7 +42,7 @@ use crate::unicast::establishment::ext::multilink::MultiLink;
 use crate::{
     unicast::{
         lowlatency::transport::TransportUnicastLowlatency,
-        transport_unicast_inner::{InitTransportError, TransportUnicastTrait},
+        transport_unicast_inner::{InitTransportError, TransportStatus, TransportUnicastTrait},
         universal::transport::TransportUnicastUniversal,
         TransportConfigUnicast, TransportUnicast,
     },
@@ -347,30 +347,60 @@ impl Default for TransportManagerBuilderUnicast {
 /*************************************/
 /*         TRANSPORT MANAGER         */
 /*************************************/
-/// Closes a transport that is registered and whose initialisation does not reach its end, see
-/// [`TransportManager::init_new_transport_unicast`].
-struct CloseIfAbandoned {
+/// The end of the initialisation of a transport that is registered, see
+/// [`TransportManager::init_new_transport_unicast`]. It holds the status lock that `add_link`
+/// took, as the initialisation did before, so that no other link is added to the transport
+/// meanwhile.
+///
+/// If the initialisation fails ([`Self::fail`]) or its future is dropped before its end, the
+/// transport is closed, once: the status is set to closed before that lock is released, so that
+/// an operation queued behind the lock (a link of the same peer being added) is refused instead
+/// of going on with a transport that is about to be deleted; then the transport is deleted.
+struct Initialisation<'a> {
     transport: Option<Arc<dyn TransportUnicastTrait>>,
-    /// The initialisation returns an error: the caller closes the transport as well (closing
-    /// twice is harmless), unless it is dropped before it does.
-    failed: bool,
+    status: Option<AsyncMutexGuard<'a, TransportStatus>>,
 }
 
-impl Drop for CloseIfAbandoned {
+impl Initialisation<'_> {
+    /// The initialisation reached its end: releases the status lock.
+    fn done(mut self) {
+        self.transport = None;
+        self.status = None;
+    }
+
+    /// The initialisation failed: closes the transport and waits for it. If this future is
+    /// dropped before the close ends, `drop` closes the transport again, in a task of its own.
+    async fn fail(mut self, reason: u8) {
+        self.mark_closed();
+        if let Some(transport) = self.transport.clone() {
+            let _ = transport.close(reason).await;
+        }
+        self.transport = None;
+    }
+
+    fn mark_closed(&mut self) {
+        if let Some(mut status) = self.status.take() {
+            *status = TransportStatus::Closed;
+        }
+    }
+}
+
+impl Drop for Initialisation<'_> {
     fn drop(&mut self) {
+        self.mark_closed();
         let Some(transport) = self.transport.take() else {
             return;
         };
-        if !self.failed {
-            tracing::warn!(
-                "The initialisation of the transport with {} was abandoned before its end (the \
-                 open or accept timeout expired meanwhile): closing the transport",
-                transport.get_zid()
-            );
-        }
+        tracing::warn!(
+            "The initialisation of the transport with {} was cancelled before its end (by the \
+             open or accept timeout, or by the caller of the open or accept): closing the \
+             transport",
+            transport.get_zid()
+        );
         // NOTE: spawned, since the future that would await it is the one being dropped, on
-        //       the runtime that was running it. Without a runtime there is nothing left to
-        //       close the transport with: the process is ending.
+        //       the runtime that was running it. If that future is dropped on a thread with no
+        //       current runtime, nothing closes the transport here: the normal open and accept
+        //       paths run on the runtimes of the transport manager.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 let _ = transport.close(close::reason::GENERIC).await;
@@ -782,29 +812,29 @@ impl TransportManager {
         //       This future must not be left there: the caller runs it under the open or the
         //       accept timeout, and `new_unicast()` below is a synchronous call that may
         //       return after that timeout has expired, in which case the future is dropped at
-        //       the next `await`. The transport is then closed, as after an error.
-        let mut abandoned = CloseIfAbandoned {
+        //       the next `await`. Whether it fails or is dropped, the transport is closed once.
+        let initialisation = Initialisation {
             transport: Some(t.clone()),
-            failed: false,
+            status: Some(add_link_guard),
         };
 
         start_tx();
 
         // Notify manager's interface that there is a new transport
-        let notified = self.notify_new_transport_unicast(&t);
-        abandoned.failed = notified.is_err();
-        transport_error!(notified, close::reason::GENERIC);
+        if let Err(e) = self.notify_new_transport_unicast(&t) {
+            initialisation.fail(close::reason::GENERIC).await;
+            return Err(InitTransportError::Closed(e));
+        }
 
         // Notify transport's callback interface that there is a new link
-        let notified = Self::notify_new_link_unicast(&t, c_link).await;
-        abandoned.failed = notified.is_err();
-        transport_error!(notified, close::reason::GENERIC);
+        if let Err(e) = Self::notify_new_link_unicast(&t, c_link).await {
+            initialisation.fail(close::reason::GENERIC).await;
+            return Err(InitTransportError::Closed(e));
+        }
 
         start_rx();
 
-        abandoned.transport = None;
-
-        drop(add_link_guard);
+        initialisation.done();
 
         zcondfeat!(
             "shared-memory",
@@ -890,6 +920,7 @@ impl TransportManager {
                 let _ = transport.close(reason).await;
                 Err(e)
             }
+            Err(InitTransportError::Closed(e)) => Err(e),
         }
     }
 
