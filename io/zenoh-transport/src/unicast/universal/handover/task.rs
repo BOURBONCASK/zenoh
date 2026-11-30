@@ -356,6 +356,11 @@ impl SenderTask {
                 if let Some(mut marker) = announced? {
                     marker.seq = self.next_seq();
                     self.push_back(marker);
+                    // The error reply is work like any other: a link that does not take it
+                    // is closed after the close period.
+                    if self.clock.is_none() {
+                        self.clock = Some(now);
+                    }
                 }
                 return Ok(());
             }

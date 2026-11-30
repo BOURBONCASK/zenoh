@@ -1735,6 +1735,21 @@ fn an_undeclaration_freed_while_a_batch_is_built_is_written_at_once() {
     assert_eq!(rig.used(), 0);
 }
 
+// The announcement of dropped replies is work like any other: a link that does not take it
+// is closed after the close period, also when the sender holds nothing else.
+#[test]
+fn a_link_that_does_not_take_an_announcement_is_closed() {
+    let mut rig = Rig::new(conf());
+    // A reply that no budget of the link can hold, while the sender holds nothing.
+    let too_large = conf().data_bytes.max(conf().large_bytes) + 1;
+    assert_eq!(rig.admit(&reply(5, too_large), 0), Err(Refusal::TooLarge));
+    assert!(rig.start_write(0), "the announcement is written");
+    assert!(!rig.start_write(CLOSE_MS - 1));
+    assert_eq!(rig.closed, None);
+    assert!(!rig.start_write(CLOSE_MS + 1));
+    assert_eq!(rig.closed, Some(CloseReason::NoProgress));
+}
+
 // C3. When more queries lose replies than can be remembered, the transport is closed: a final
 // is never sent as if nothing had been dropped.
 #[test]
