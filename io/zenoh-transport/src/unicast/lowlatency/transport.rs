@@ -51,8 +51,9 @@ use crate::{
 pub(crate) struct TransportUnicastLowlatency {
     // Transport Manager
     pub(super) manager: TransportManager,
-    // Transport config
-    pub(super) config: TransportConfigUnicast,
+    // Transport config, shared by every clone of this transport: its address identifies the
+    // transport in the manager, see `delete`.
+    pub(super) config: Arc<TransportConfigUnicast>,
     // The link associated to the transport
     pub(super) link: Arc<RwLock<Option<TransportLinkUnicast>>>,
     // The callback
@@ -82,7 +83,7 @@ impl TransportUnicastLowlatency {
     ) -> Arc<dyn TransportUnicastTrait> {
         Arc::new(TransportUnicastLowlatency {
             manager,
-            config,
+            config: Arc::new(config),
             link: Arc::new(RwLock::new(None)),
             callback: Arc::new(SyncRwLock::new(None)),
             status: Arc::new(AsyncMutex::new(TransportStatus::Uninitialized)),
@@ -148,7 +149,10 @@ impl TransportUnicastLowlatency {
         // We also drop the status_guard, to avoid deadlock due to different lock acquisition order in init_existing_transport unicast.
         // The lock is no longer needed at this point, as we have already marked the transport as not alive and taken the callback to notify it of the closure.
         drop(status_guard);
-        let _ = self.manager.del_transport_unicast(&self.config.zid).await;
+        // The deletion may run on any clone of this transport (the tasks of the link hold
+        // clones), and more than once: unregister this transport only, not a newer one with
+        // the same peer.
+        let _ = self.manager.del_this_transport_unicast(&self.config).await;
         Ok(())
     }
 
