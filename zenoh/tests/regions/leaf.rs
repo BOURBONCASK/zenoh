@@ -508,13 +508,22 @@ async fn test_regions_leaf_uplink_to_a_router_with_the_auto_preset() {
 }
 
 /// The state of the uplink of `bridge`, from its admin space.
+///
+/// The query can also go to a north remote whose interest is not answered, which never ends
+/// it: the reply of the admin space is taken as soon as it comes, not at the end of the query,
+/// and the error the query ends with then is skipped.
 async fn uplink_state(bridge: &Session) -> serde_json::Value {
     let replies = ztimeout!(bridge
         .get(format!("@/{}/router/uplink", bridge.zid()))
+        .consolidation(ConsolidationMode::None)
         .timeout(Duration::from_secs(2)))
     .unwrap();
-    let reply = ztimeout!(replies.recv_async()).expect("no reply from the admin space");
-    serde_json::from_slice(&reply.result().unwrap().payload().to_bytes()).unwrap()
+    loop {
+        let reply = ztimeout!(replies.recv_async()).expect("no reply from the admin space");
+        if let Ok(sample) = reply.result() {
+            return serde_json::from_slice(&sample.payload().to_bytes()).unwrap();
+        }
+    }
 }
 
 /// The states of the configured interests of `bridge`, from its admin space.
