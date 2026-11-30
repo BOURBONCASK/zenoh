@@ -225,6 +225,10 @@ fn a_routed_query_carries_the_end_of_its_branch() {
     let after = Instant::now();
     assert!(lifetime.expiry >= before + default_timeout);
     assert!(lifetime.expiry <= after + default_timeout);
+
+    // A timeout that no clock can hold: the branch ends far away, and nothing overflows.
+    let (_, lifetime) = s.ask(3, Some(Duration::MAX)).remove(0);
+    assert!(lifetime.expiry > Instant::now() + Duration::from_secs(365 * 24 * 3600));
 }
 
 // A query that the transport reports as not sent ends at once for the one who asked: an

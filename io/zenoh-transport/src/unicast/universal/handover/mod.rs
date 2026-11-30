@@ -273,6 +273,16 @@ pub struct RequestLifetime {
     pub branch: Option<Weak<dyn Any + Send + Sync>>,
 }
 
+impl RequestLifetime {
+    /// The instant `timeout` after `now`: the end of a branch that is made at `now`. A
+    /// timeout that no clock can hold (a session may ask for `Duration::MAX`) ends a century
+    /// from `now`.
+    pub fn end(now: Instant, timeout: Duration) -> Instant {
+        const A_CENTURY: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+        now.checked_add(timeout).unwrap_or_else(|| now + A_CENTURY)
+    }
+}
+
 /// Why a query was not sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UndeliveredReason {
@@ -754,7 +764,10 @@ impl Sender {
                 // without a branch was made a moment ago.
                 let branch_end = match lifetime {
                     Some(lifetime) => lifetime.expiry,
-                    None => now + r.ext_timeout.unwrap_or(self.conf.default_query_timeout),
+                    None => RequestLifetime::end(
+                        now,
+                        r.ext_timeout.unwrap_or(self.conf.default_query_timeout),
+                    ),
                 };
                 let token = self.next_request.fetch_add(1, Ordering::Relaxed);
                 let meta = Box::new(RequestMeta {

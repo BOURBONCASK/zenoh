@@ -1779,6 +1779,16 @@ fn a_link_that_does_not_take_an_announcement_is_closed() {
     assert_eq!(rig.closed, Some(CloseReason::NoProgress));
 }
 
+// A query with a timeout that no clock can hold is a query like any other.
+#[test]
+fn a_query_with_an_endless_timeout_is_sent() {
+    let mut rig = Rig::new(conf());
+    rig.admit(&query(1, Some(Duration::MAX)), 0).unwrap();
+    assert_eq!(rig.pump(5), 1);
+    assert_eq!(rig.seen(), [Seen::Request(1)]);
+    assert_eq!(rig.used(), 0);
+}
+
 // C3. When more queries lose replies than can be remembered, the transport is closed: a final
 // is never sent as if nothing had been dropped.
 #[test]

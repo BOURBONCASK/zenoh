@@ -290,7 +290,7 @@ impl Face {
                     .unwrap_or(rtables.data.queries_default_timeout);
                 // Taken before the clean-up tasks are spawned: no branch outlives it.
                 let lifetime = branch.map(|branch| RequestLifetime {
-                    expiry: Instant::now() + timeout,
+                    expiry: RequestLifetime::end(Instant::now(), timeout),
                     branch: Some(branch),
                 });
 
