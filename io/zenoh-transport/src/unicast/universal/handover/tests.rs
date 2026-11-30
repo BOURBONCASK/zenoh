@@ -1060,36 +1060,67 @@ mod heap {
 }
 
 // The budgets count what the sender holds: the bytes that it has asked of the allocator for
-// the messages it has taken are never more than what these messages are charged, for messages
-// of every kind, when they are handed over and when the task has sorted them into its queues
-// and tables. When everything has been sent, nothing is kept for it.
+// the messages it has taken are never more than what these messages are charged, when they
+// are handed over and when the task has sorted them into its queues and tables. When
+// everything has been sent, nothing is kept for it: not the messages, and not the room that
+// queues and tables had for them. Each kind of message is measured on its own, so that what
+// one kind is charged too much does not hide what another is charged too little.
 #[test]
 fn the_budgets_count_what_a_sender_holds() {
+    holds_what_it_is_charged(
+        "small publications",
+        (0..20_000).map(|_| put(DATA, 1)).collect(),
+    );
+    holds_what_it_is_charged(
+        "publications that use key expression ids",
+        (1..=500)
+            .map(|id| put_key(Priority::Background, 16, id))
+            .collect(),
+    );
+    holds_what_it_is_charged(
+        "undeclarations that wait for the uses of their ids",
+        (1..=500)
+            .map(|id| put_key(Priority::Background, 16, id))
+            .chain((1..=500).map(undeclare_key))
+            .collect(),
+    );
+    // Queries whose branch ends before the age limit, and others.
+    holds_what_it_is_charged(
+        "queries",
+        (0..900)
+            .map(|rid| query(rid, Some(Duration::from_millis(100))))
+            .chain((0..900).map(|rid| query(1_000 + rid, None)))
+            .collect(),
+    );
+    holds_what_it_is_charged(
+        "replies and finals",
+        (0..300)
+            .map(|rid| reply_on(rid, 16, "robot/srv/some/key".into()))
+            .chain((0..300).map(fin))
+            .collect(),
+    );
+    holds_what_it_is_charged("declarations", (1..=2_000).map(declare_key).collect());
+    holds_what_it_is_charged(
+        "messages longer than a batch",
+        (0..3).map(|_| put(DATA, 40 * 1024)).collect(),
+    );
+}
+
+/// Hands `msgs` over to a sender whose link is writing, lets the task sort them, and then
+/// lets everything be sent. At each of these moments, what the thread has asked of the
+/// allocator since the first of them and not given back is compared with what the budgets
+/// count.
+fn holds_what_it_is_charged(kind: &str, msgs: Vec<NetworkMessage>) {
     let mut rig = Rig::new(HandoverConf {
-        data_bytes: 4 << 20,
-        large_bytes: 4 << 20,
+        data_bytes: 16 << 20,
+        large_bytes: 16 << 20,
         reserve_min_bytes: 64 * 1024,
-        reserve_max_bytes: 4 << 20,
+        reserve_max_bytes: 16 << 20,
         ..conf()
     });
     // A write is pending: what is handed over stays with the sender.
     rig.admit(&put(DATA, 900), 0).unwrap();
     assert!(rig.start_write(0));
-    // The messages are made before anything is counted.
-    let mut msgs = Vec::new();
-    // Small publications: what they are charged is almost all for what is kept beside them.
-    msgs.extend((0..2_000).map(|_| put(DATA, 1)));
-    // Publications that use key expression ids, and the undeclarations that wait for them.
-    msgs.extend((1..=500).map(|id| put_key(Priority::Background, 16, id)));
-    msgs.extend((1..=500).map(undeclare_key));
-    // Queries whose branch ends before the age limit, and others; replies; finals;
-    // declarations; a message longer than a batch.
-    msgs.extend((0..300).map(|rid| query(rid, Some(Duration::from_millis(100)))));
-    msgs.extend((0..300).map(|rid| query(1_000 + rid, None)));
-    msgs.extend((0..300).map(|rid| reply_on(rid, 16, "robot/srv/some/key".into())));
-    msgs.extend((0..300).map(fin));
-    msgs.extend((1..=200).map(|id| declare_key(1_000 + id)));
-    msgs.push(put(DATA, 40 * 1024));
 
     let used = rig.used();
     let mark = heap::Mark::new();
@@ -1100,7 +1131,7 @@ fn the_budgets_count_what_a_sender_holds() {
     let held = mark.held();
     assert!(
         held <= charged,
-        "handed over: {held} bytes held, {charged} charged"
+        "{kind}, handed over: {held} bytes held, {charged} charged"
     );
 
     // The task takes them and sorts them.
@@ -1109,7 +1140,7 @@ fn the_budgets_count_what_a_sender_holds() {
         match rig.task.as_mut().unwrap().step(now) {
             Step::Again => {}
             Step::Idle(_) => break,
-            _ => panic!("a batch during a write, or the sender closed"),
+            _ => panic!("{kind}: a batch during a write, or the sender closed"),
         }
     }
     assert_eq!(rig.task.as_ref().unwrap().nodes(), msgs.len() + 1);
@@ -1117,7 +1148,7 @@ fn the_budgets_count_what_a_sender_holds() {
     let held = mark.held();
     assert!(
         held <= charged + SENDER_FIXED as isize,
-        "in the queues: {held} bytes held, {charged} charged"
+        "{kind}, in the queues: {held} bytes held, {charged} charged"
     );
 
     // Everything is sent. Nothing of it is charged any more, and nothing is kept for it.
@@ -1129,16 +1160,16 @@ fn the_budgets_count_what_a_sender_holds() {
             Step::Write(batch) => task.written(batch, now),
             Step::Again => {}
             Step::Idle(_) => break,
-            _ => panic!("the sender closed"),
+            _ => panic!("{kind}: the sender closed"),
         }
     }
-    assert_eq!(rig.used(), 0);
-    assert_eq!(rig.task.as_ref().unwrap().nodes(), 0);
-    assert!(rig.undelivered().is_empty());
+    assert_eq!(rig.used(), 0, "{kind}");
+    assert_eq!(rig.task.as_ref().unwrap().nodes(), 0, "{kind}");
+    assert!(rig.undelivered().is_empty(), "{kind}");
     let held = mark.held();
     assert!(
         held <= SENDER_FIXED as isize,
-        "everything sent: {held} bytes held"
+        "{kind}, everything sent: {held} bytes held"
     );
 }
 
@@ -1436,9 +1467,11 @@ fn stopping_the_queries_waits_for_a_report_that_is_being_handled() {
             (stopped.len(), handled.load(Ordering::SeqCst))
         });
         std::thread::sleep(Duration::from_millis(100));
-        assert!(!stop.is_finished(), "the stop did not wait for the handler");
+        let waited = !stop.is_finished();
         release.send(()).unwrap();
-        assert_eq!(stop.join().unwrap(), (0, true));
+        let stopped = stop.join().unwrap();
+        assert!(waited, "the stop did not wait for the handler");
+        assert_eq!(stopped, (0, true));
     });
 }
 
@@ -1829,8 +1862,22 @@ fn a_step_discards_a_bounded_number_of_expired_messages() {
 // of a control message; when it has gone, the next one does.
 #[test]
 fn the_oldest_waiting_undeclaration_decides() {
-    let mut rig = Rig::new(conf());
     let large = 3 * MTU as usize;
+    // Two wait at the same time: the first one decides, not the last one.
+    let mut rig = Rig::new(conf());
+    rig.admit(&put_key(DATA, large, 7), 0).unwrap();
+    assert!(rig.start_write(0));
+    rig.admit(&undeclare_key(7), 1).unwrap();
+    rig.admit(&put_key(Priority::Background, 100, 8), 900)
+        .unwrap();
+    rig.admit(&undeclare_key(8), 905).unwrap();
+    assert!(!rig.start_write(1 + CONTROL_MAX_AGE_MS - 1));
+    assert_eq!(rig.closed, None);
+    assert!(!rig.start_write(1 + CONTROL_MAX_AGE_MS + 1));
+    assert_eq!(rig.closed, Some(CloseReason::ControlAge));
+
+    // The first one goes out: the second one decides, with its own age.
+    let mut rig = Rig::new(conf());
     rig.admit(&put_key(DATA, large, 7), 0).unwrap();
     assert!(rig.start_write(0));
     rig.admit(&undeclare_key(7), 1).unwrap();
