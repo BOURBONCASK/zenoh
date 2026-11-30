@@ -272,6 +272,94 @@ pub(crate) async fn deletion_gate(zid: &ZenohIdProto) {
     }
 }
 
+struct UnregistrationGateState {
+    /// One permit per unregistration that may go on; closed once the gate is open.
+    permits: tokio::sync::Semaphore,
+    arrived: std::sync::atomic::AtomicUsize,
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+/// The unregistrations that tests hold back, by the Zenoh ID of the node that deletes.
+static UNREGISTRATION_GATES: std::sync::Mutex<Vec<(ZenohIdProto, Arc<UnregistrationGateState>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Holds back the removal of unicast transports from the transports of a node, see
+/// [`gate_unregistrations`].
+pub struct UnregistrationGate {
+    zid: ZenohIdProto,
+    state: Arc<UnregistrationGateState>,
+}
+
+impl UnregistrationGate {
+    /// The number of deletions that have reached the gate, held back or not.
+    pub fn arrived(&self) -> usize {
+        self.state.arrived.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The number of deletions that are waiting at the gate.
+    pub fn waiting(&self) -> usize {
+        self.state.waiting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Lets one more deletion go on: the one that has waited longest, or else the next one.
+    pub fn let_one_go(&self) {
+        self.state.permits.add_permits(1);
+    }
+
+    /// Lets the deletions that wait, and the later ones, go on.
+    pub fn open(&self) {
+        UNREGISTRATION_GATES
+            .lock()
+            .unwrap()
+            .retain(|(_, state)| !Arc::ptr_eq(state, &self.state));
+        self.state.permits.close();
+    }
+}
+
+impl Drop for UnregistrationGate {
+    fn drop(&mut self) {
+        tracing::trace!("Unregistrations of the transports of {} go on", self.zid);
+        self.open();
+    }
+}
+
+/// From now on and until the returned gate is opened or dropped, the deletion of a unicast
+/// transport of the node `zid` stops after it has closed the transport and released its status
+/// lock, and before it removes the transport from the transports of the node, except for the
+/// first `passing` deletions to get there: a removal that comes as late as the test wants.
+pub fn gate_unregistrations(zid: ZenohIdProto, passing: usize) -> UnregistrationGate {
+    let state = Arc::new(UnregistrationGateState {
+        permits: tokio::sync::Semaphore::new(passing),
+        arrived: std::sync::atomic::AtomicUsize::new(0),
+        waiting: std::sync::atomic::AtomicUsize::new(0),
+    });
+    UNREGISTRATION_GATES
+        .lock()
+        .unwrap()
+        .push((zid, state.clone()));
+    UnregistrationGate { zid, state }
+}
+
+/// Waits at the unregistration gate of the node `zid`, if tests have set one.
+pub(crate) async fn unregistration_gate(zid: &ZenohIdProto) {
+    let state = UNREGISTRATION_GATES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(gated, _)| gated == zid)
+        .map(|(_, state)| state.clone());
+    if let Some(state) = state {
+        use std::sync::atomic::Ordering::SeqCst;
+        state.arrived.fetch_add(1, SeqCst);
+        state.waiting.fetch_add(1, SeqCst);
+        // a permit is spent by the deletion that takes it; a closed gate lets everyone go
+        if let Ok(permit) = state.permits.acquire().await {
+            permit.forget();
+        }
+        state.waiting.fetch_sub(1, SeqCst);
+    }
+}
+
 /// The pushes that tests make fail: (node, remote).
 static FAILING_PUSHES: std::sync::Mutex<Vec<(ZenohIdProto, ZenohIdProto)>> =
     std::sync::Mutex::new(Vec::new());
