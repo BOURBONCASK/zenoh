@@ -517,17 +517,16 @@ impl QueryCleanup {
     }
 }
 
-/// Runs what the clean-up task of the query that is pending under `qid` runs when its timeout
-/// fires.
+/// The clean-up task of the query that is pending under `qid` now, as routing started it when
+/// it made the query pending: calling what is returned is its timeout firing, whenever that
+/// is, and whatever is pending under `qid` then.
 #[cfg(all(test, feature = "test"))]
-pub(crate) fn run_query_timeout(
+pub(crate) fn query_timeout(
     tables: &Arc<TablesLock>,
     face: &Arc<FaceState>,
     qid: RequestId,
     qos: response::ext::QoSType,
-) {
-    // The task of a branch is started with the query of the branch, when routing has just
-    // made it pending.
+) -> impl FnOnce() + Send {
     let query = {
         let _queries_lock = zread!(tables.queries_lock);
         face.pending_queries
@@ -543,7 +542,19 @@ pub(crate) fn run_query_timeout(
         qos,
         timeout: Duration::ZERO,
     };
-    futures::executor::block_on(cleanup.run());
+    move || futures::executor::block_on(cleanup.run())
+}
+
+/// Runs what the clean-up task of the query that is pending under `qid` runs when its timeout
+/// fires.
+#[cfg(all(test, feature = "test"))]
+pub(crate) fn run_query_timeout(
+    tables: &Arc<TablesLock>,
+    face: &Arc<FaceState>,
+    qid: RequestId,
+    qos: response::ext::QoSType,
+) {
+    query_timeout(tables, face, qid, qos)()
 }
 
 #[async_trait]

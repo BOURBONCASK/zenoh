@@ -41,7 +41,8 @@ use super::{try_init_tracing_subscriber, FaceDef, Harness, HarnessBuilder, MockF
 use crate::net::{
     primitives::Primitives,
     routing::dispatcher::queries::{
-        claim_undelivered_queries, complete_claimed_queries, run_query_timeout, ClaimedQuery,
+        claim_undelivered_queries, complete_claimed_queries, query_timeout, run_query_timeout,
+        ClaimedQuery,
     },
 };
 
@@ -460,6 +461,42 @@ fn a_running_timeout_does_not_end_the_next_query_of_its_request_id() {
     s.final_from(0, second.0);
     assert_eq!(s.asker_saw(), (vec!["Timeout".to_string()], 2));
     assert_eq!(s.pending(0), 0);
+}
+
+// The timeout of a query fires when its query has ended and the next query on the face has
+// its request id: the clean-up task was started for the first query, and ends nothing else.
+// (The task is cancelled when its query ends; one that has fired and waits for the lock of
+// the pending queries is not.)
+#[test]
+fn a_timeout_of_an_earlier_query_does_not_end_the_one_that_has_its_id() {
+    let s = setup(1);
+    let first = s.ask(1, None).remove(0);
+    let owner = &s.owners[0].face;
+    let timeout_of_the_first = query_timeout(
+        &owner.tables,
+        &owner.state,
+        first.0,
+        response::ext::QoSType::DEFAULT,
+    );
+    s.final_from(0, first.0);
+    assert_eq!(s.asker_saw(), (vec![], 1));
+
+    get_mut_unchecked(&mut owner.state.clone()).next_qid = first.0.wrapping_sub(1);
+    let second = s.ask(2, None).remove(0);
+    assert_eq!(second.0, first.0, "the request id was not used again");
+
+    timeout_of_the_first();
+    assert_eq!(
+        s.pending(0),
+        1,
+        "the timeout of the first query ended the second"
+    );
+    assert_eq!(s.asker_saw(), (vec![], 1));
+
+    // The timeout of the second query is its own.
+    s.timeout(0, second.0);
+    assert_eq!(s.pending(0), 0);
+    assert_eq!(s.asker_saw(), (vec!["Timeout".to_string()], 2));
 }
 
 // A timeout that finds its branch ended says nothing: there is no "Timeout" error reply behind
