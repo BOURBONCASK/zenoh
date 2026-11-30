@@ -308,6 +308,11 @@ impl Pair {
     /// sender writes. Afterwards a write is pending, and what is scheduled waits behind it.
     async fn fill_until_stuck(&self, priority: Priority, first: u64, size: usize) {
         self.fill(priority, first, size);
+        self.stuck().await;
+    }
+
+    /// Waits until the link takes nothing more.
+    async fn stuck(&self) {
         let sent = || self.transport.get_handover_status().unwrap().unwrap().sent;
         let (mut last, mut since) = (sent(), Instant::now());
         while since.elapsed() < Duration::from_millis(300) {
@@ -342,8 +347,13 @@ async fn a_stalled_selected_link_does_not_hold_its_callers() {
 
     pair.proxy.stall();
     // Far more than the sockets hold: the link is writing and cannot go on.
-    let taken = pair.fill(Priority::Data, 10, 1_000);
+    let mut taken = pair.fill(Priority::Data, 10, 1_000);
     assert!(taken >= 200, "{taken}");
+    // For a moment the sockets still absorb what the sender writes, and the queue of the
+    // priority empties as fast as the test looks at it. When the link takes nothing more,
+    // what that freed is filled again: from here on the queue stays as it is.
+    pair.stuck().await;
+    taken += pair.fill(Priority::Data, 10 + taken, 1_000);
     // The budget of a priority is its own: another priority is still taken.
     assert!(pair.schedule(put(Priority::RealTime, CongestionControl::Block, 0, 64)));
     // Declarations have the reserve.
