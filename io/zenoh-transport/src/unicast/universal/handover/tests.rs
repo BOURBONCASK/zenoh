@@ -1106,6 +1106,35 @@ fn the_budgets_count_what_a_sender_holds() {
     );
 }
 
+// Queries that are given up without being started leave nothing behind either: the table of
+// the queries that have not started gives back its room however they end.
+#[test]
+fn queries_that_are_given_up_leave_nothing_behind() {
+    let conf = HandoverConf {
+        data_bytes: 16 << 20,
+        large_bytes: 16 << 20,
+        ..conf()
+    };
+    let max_age_ms = conf.max_age.as_millis() as u64;
+    let mut rig = Rig::new(conf);
+    rig.admit(&put(DATA, 900), 0).unwrap();
+    assert!(rig.start_write(0));
+    let mark = heap::Mark::new();
+    for rid in 0..4_000 {
+        rig.admit(&query(rid, None), 0).unwrap();
+    }
+    // The write stays pending and the queries pass their age: all are given up.
+    assert!(!rig.start_write(max_age_ms + 1));
+    assert_eq!(rig.closed, None);
+    assert_eq!(rig.task.as_ref().unwrap().nodes(), 1);
+    assert_eq!(rig.undelivered().len(), COMPLETION_CAPACITY);
+    let held = mark.held();
+    assert!(
+        held <= SENDER_FIXED as isize,
+        "{held} bytes held for queries that were given up"
+    );
+}
+
 /// Hands `msgs` over to a sender whose link is writing, lets the task sort them, and then
 /// lets everything be sent. At each of these moments, what the thread has asked of the
 /// allocator since the first of them and not given back is compared with what the budgets

@@ -415,6 +415,17 @@ struct Unstarted {
     waiting: HashMap<u64, Waiting>,
 }
 
+impl Unstarted {
+    /// Gives back the room of the queries that left the table: what a burst needed is not
+    /// kept after the burst, however its queries ended.
+    fn trim(&mut self) {
+        if self.waiting.capacity() > 32 && self.waiting.len() < self.waiting.capacity() / 4 {
+            let keep = (self.waiting.len() * 2).max(32);
+            self.waiting.shrink_to(keep);
+        }
+    }
+}
+
 /// What the task of the sender is told when it is about to start a query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Start {
@@ -512,6 +523,7 @@ impl Drop for Prepared<'_> {
                     // Its branch ends with the transport, or by its timeout.
                     let mut requests = self.sender.requests.lock().unwrap();
                     requests.waiting.remove(&meta.token);
+                    requests.trim();
                 }
                 self.sender.forget(&entry);
             }
@@ -1001,12 +1013,7 @@ impl Sender {
             return Start::NoRoom;
         }
         requests.waiting.remove(&token);
-        if requests.waiting.capacity() > 32
-            && requests.waiting.len() < requests.waiting.capacity() / 4
-        {
-            let keep = (requests.waiting.len() * 2).max(32);
-            requests.waiting.shrink_to(keep);
-        }
+        requests.trim();
         Start::Started
     }
 
@@ -1015,6 +1022,7 @@ impl Sender {
     pub(super) fn give_up_request(&self, token: u64, reason: UndeliveredReason) {
         let mut requests = self.requests.lock().unwrap();
         if let Some((rid, branch)) = requests.waiting.remove(&token) {
+            requests.trim();
             // With the table locked: a report is either among those that `stop_requests`
             // returns, or made after it for a query that it did not see.
             self.report_undelivered(rid, reason, branch);
