@@ -40,6 +40,8 @@ pub(crate) type TransportError = (zenoh_result::Error, Arc<dyn TransportUnicastT
 pub(crate) enum InitTransportError {
     Link(Box<LinkError>),
     Transport(TransportError),
+    /// The transport is closed already.
+    Closed(zenoh_result::Error),
 }
 
 pub(crate) type AddLinkResult<'a> = Result<
