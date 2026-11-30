@@ -977,20 +977,11 @@ impl TransportManager {
             .collect()
     }
 
-    pub(super) async fn del_transport_unicast(&self, peer: &ZenohIdProto) -> ZResult<()> {
-        zasynclock!(self.state.unicast.transports)
-            .remove(peer)
-            .ok_or_else(|| {
-                let e = zerror!("Can not delete the transport of peer: {}", peer);
-                tracing::trace!("{}", e);
-                e
-            })?;
-        Ok(())
-    }
-
     /// Unregisters the transport that owns `config`, and nothing else: a teardown that
     /// gets here late can find the transport of a newer connection with the same peer
-    /// registered under its peer id.
+    /// registered under its peer id. Each transport holds its configuration behind one `Arc`
+    /// shared by all its clones, so the address of `config` identifies it; the caller holds
+    /// the transport, so no other transport can be given that address meanwhile.
     pub(super) async fn del_this_transport_unicast(
         &self,
         config: &TransportConfigUnicast,
