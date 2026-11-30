@@ -135,6 +135,8 @@ pub(crate) struct SenderTask {
     /// period counts from here. `None` when nothing is pending.
     clock: Option<Instant>,
     closed: Option<CloseReason>,
+    /// An undeclaration left its wait for the Control lane since the last batch was begun.
+    unparked: bool,
     /// Nothing is admitted any more, and what was handed over is all with the task.
     intake_closed: bool,
     torn_down: bool,
@@ -158,6 +160,7 @@ impl SenderTask {
             batch: Some(batch),
             flight: Vec::new(),
             clock: None,
+            unparked: false,
             closed: None,
             intake_closed: false,
             torn_down: false,
@@ -212,6 +215,7 @@ impl SenderTask {
             return Step::Idle(self.deadline());
         };
         batch.clear();
+        self.unparked = false;
         let more = match self.build(&mut batch, now) {
             Ok(more) => more,
             Err(reason) => {
@@ -223,7 +227,10 @@ impl SenderTask {
             return Step::Write(batch);
         }
         self.batch = Some(batch);
-        if more || !self.unclassified.is_empty() {
+        // What was given up while the batch was built may have been the last use of a key
+        // expression id: its undeclaration is in the Control lane now, behind the place where
+        // the batch was begun, and is written in the next step, not at the next message.
+        if more || self.unparked || !self.unclassified.is_empty() {
             return Step::Again;
         }
         if !self.pending() {
@@ -856,6 +863,7 @@ impl SenderTask {
             let lane = &mut self.lanes[entry.lane];
             lane.swept += 1;
             lane.queue.push_front(entry);
+            self.unparked = true;
         }
     }
 

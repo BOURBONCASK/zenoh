@@ -1697,6 +1697,44 @@ fn a_query_that_is_over_is_not_started() {
     assert_eq!(rig.used(), 0);
 }
 
+// A query that is given up when a batch is built can be the last use of a key expression id.
+// The undeclaration that waited for it is written in the same turn: the sender does not wait
+// for the next message with it, and does not count it as a link without progress.
+#[test]
+fn an_undeclaration_freed_while_a_batch_is_built_is_written_at_once() {
+    let mut rig = Rig::new(conf());
+    rig.admit(&put(DATA, 900), 0).unwrap();
+    assert!(rig.start_write(0));
+    // A query that uses the id 7, and whose routing query ends while it waits.
+    let over: Arc<dyn Any + Send + Sync> = Arc::new(());
+    let lifetime = RequestLifetime {
+        expiry: rig.at(1_000),
+        branch: Some(Arc::downgrade(&over)),
+    };
+    let mut asks = query(1, None);
+    if let NetworkBody::Request(request) = &mut asks.body {
+        request.wire_expr = WireExpr {
+            scope: 7,
+            suffix: "q".into(),
+            mapping: Mapping::Sender,
+        };
+    }
+    rig.sender
+        .admit(asks.as_ref(), Some(&lifetime), rig.at(0))
+        .unwrap();
+    rig.admit(&undeclare_key(7), 1).unwrap();
+    drop(over);
+    rig.complete_write(10);
+
+    assert!(rig.start_write(10), "the undeclaration waits for a message");
+    assert_eq!(rig.seen(), [Seen::Put(DATA, 900, 0), Seen::UndeclareKey(7)]);
+    assert_eq!(rig.undelivered(), [(1, UndeliveredReason::Expired)]);
+    rig.complete_write(10);
+    assert!(!rig.start_write(10 + 10 * CLOSE_MS));
+    assert_eq!(rig.closed, None);
+    assert_eq!(rig.used(), 0);
+}
+
 // C3. When more queries lose replies than can be remembered, the transport is closed: a final
 // is never sent as if nothing had been dropped.
 #[test]
