@@ -1174,18 +1174,14 @@ fn holds_what_it_is_charged(kind: &str, msgs: Vec<NetworkMessage>) {
 }
 
 // What a message is charged besides its bytes stays a few hundred bytes: the budgets of a
-// rule are sized in messages with these numbers.
-#[test]
-fn the_fixed_charges_are_a_few_hundred_bytes() {
-    println!(
-        "entry {ENTRY_CHARGE}, key use +{KEY_CHARGE}, undeclaration +{PARK_CHARGE}, query \
-         +{REQUEST_CHARGE} (and its head twice), loss record {LOSS_CHARGE}, fixed per sender \
-         {SENDER_FIXED}"
-    );
-    assert!((128..=384).contains(&ENTRY_CHARGE), "{ENTRY_CHARGE}");
+// rule are sized in messages with these numbers (64-bit: an entry 288, a use of a key id 63
+// more, an undeclaration 191 more, a query 391 more and twice its head, the record of a
+// refused reply 99).
+const _: () = {
+    assert!(ENTRY_CHARGE >= 128 && ENTRY_CHARGE <= 384);
     assert!(KEY_CHARGE <= 128 && PARK_CHARGE <= 256 && REQUEST_CHARGE <= 512);
     assert!(LOSS_CHARGE <= 192);
-}
+};
 
 // A message that is refused for its budget asks nothing of the allocator: the room is taken
 // before anything is made for the message.
@@ -1209,11 +1205,11 @@ fn a_refusal_asks_nothing_of_the_allocator() {
     let key = "k".repeat(600);
     let finals = (0..100).map(fin).collect::<Vec<_>>();
     let answer = reply_on(7, 16, key.into());
-    for rid in 0..100 {
+    for last in &finals {
         if rig.sender.usage().reserve + 600 > conf.reserve_max_bytes {
             break;
         }
-        rig.admit(&finals[rid], 0).unwrap();
+        rig.admit(last, 0).unwrap();
     }
     assert!(rig.sender.usage().reserve + 600 > conf.reserve_max_bytes);
     let mark = heap::Mark::new();
