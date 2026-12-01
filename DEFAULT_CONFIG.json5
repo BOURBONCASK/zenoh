@@ -703,8 +703,11 @@
           /// as it comes. When the batches of one priority follow each other closely (four begun
           /// within `batching.time_limit`), a batch that is not full waits for more messages until
           /// it is full or the oldest of those four is `batching.time_limit` old, so that a stream
-          /// of small messages goes out in a few batches. No message waits longer than that for
-          /// this reason, and none waits for messages of a lower priority.
+          /// of small messages goes out in a few batches. A batch counts for the priority of the
+          /// first message in it. No wait is set to end later than that, and none is set because
+          /// of batches of a lower priority. `batching.time_limit` bounds the decision to wait, not
+          /// the moment at which a message is on the wire: the wait ends by a timer of the task
+          /// that writes the link, and the message is written when that task next runs.
           ///
           /// Supported: QUIC links (all priorities go on one stream) of transports with QoS, one
           /// link, without shared memory and without lowlatency. `wait_before_close` must be
