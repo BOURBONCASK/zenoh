@@ -509,10 +509,12 @@ impl Item {
         }
     }
 
-    /// The encoded bytes that the message brings to a batch.
+    /// The encoded bytes that the message brings to a batch: what the task counts for it
+    /// once it is in a queue. The room that a query keeps in front of its head is not among
+    /// them.
     fn len(&self) -> usize {
         match self {
-            Item::Entry(entry) => entry.bytes.len(),
+            Item::Entry(entry) => entry.bytes.len() - entry.skip,
             Item::ReplyLost(..) => 0,
         }
     }

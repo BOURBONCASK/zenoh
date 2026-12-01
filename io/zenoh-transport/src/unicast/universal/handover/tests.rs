@@ -3198,3 +3198,43 @@ fn what_is_queued_below_a_query_that_is_not_started_waits_with_it() {
     );
     assert_eq!(rig.used(), 0);
 }
+
+/// Four batches of this priority within the time limit, and a fifth message that waits for
+/// the timer of the first: `FILL_MS`.
+fn stream(rig: &mut Rig, priority: Priority) {
+    one_by_one(rig, priority, 4);
+    rig.admit(&put(priority, 10), 4).unwrap();
+    assert_eq!(rig.pump(4), 0, "the fifth batch did not wait");
+}
+
+// The bytes that wake a task whose batch fills are the bytes that the messages bring to the
+// batch: queries, which keep room in front of their head, wake it when their encoding fills
+// the batch, not before.
+#[test]
+fn queries_wake_a_sender_when_their_encoding_fills_the_batch() {
+    let mut rig = Rig::new(batching());
+    stream(&mut rig, DATA);
+    let _ = woken(&rig.sender);
+    let mut room = MTU as usize - encoded_len(put(DATA, 10).as_ref());
+    let mut queries = 0;
+    loop {
+        let query = query(queries, None);
+        let len = encoded_len(query.as_ref());
+        rig.admit(&query, 5).unwrap();
+        queries += 1;
+        if len >= room {
+            break;
+        }
+        room -= len;
+        assert!(
+            !woken(&rig.sender),
+            "query {queries} woke a task whose batch has room for {room} bytes more"
+        );
+    }
+    assert!((queries as usize) < task::QUANTUM - 1, "{queries}");
+    assert!(
+        woken(&rig.sender),
+        "a batch of bytes did not wake the task that lets a batch fill"
+    );
+    assert!(rig.pump(5) >= 1);
+}
