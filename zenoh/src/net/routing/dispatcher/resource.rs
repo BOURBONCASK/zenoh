@@ -724,7 +724,9 @@ impl Resource {
                     .face_ctxs
                     .get(&face.id)
                 {
-                    if let Some(expr_id) = ctx.remote_expr_id {
+                    // Not for a face whose messages may wait in its transport: the peer may
+                    // retire its id before the declaration arrives.
+                    if let Some(expr_id) = ctx.remote_expr_id.filter(|_| !face.own_keys_only) {
                         return WireExpr {
                             scope: expr_id,
                             suffix: wildsuffix.into(),
@@ -794,7 +796,9 @@ impl Resource {
     /// then the parent tree is walked through. If there is still no declared keyexpr, the whole
     /// prefix+suffix string is used.
     pub fn get_best_key<'a>(&self, suffix: &'a str, sid: usize) -> WireExpr<'a> {
-        /// Retrieve a declared keyexpr, either local or remote.
+        /// Retrieve a declared keyexpr, either local or remote. Only a local one for a face
+        /// whose messages may wait in its transport (`FaceState::own_keys_only`): the peer
+        /// may retire its id while a message that names it waits.
         fn get_wire_expr<'a>(
             prefix: &Resource,
             suffix: impl FnOnce() -> Cow<'a, str>,
@@ -802,7 +806,7 @@ impl Resource {
         ) -> Option<WireExpr<'a>> {
             let ctx = prefix.face_ctxs.get(&sid)?;
             let (scope, mapping) = match (ctx.remote_expr_id, ctx.local_expr_id) {
-                (Some(expr_id), _) => (expr_id, Mapping::Receiver),
+                (Some(expr_id), _) if !ctx.face.own_keys_only => (expr_id, Mapping::Receiver),
                 (_, Some(expr_id)) => (expr_id, Mapping::Sender),
                 _ => return None,
             };

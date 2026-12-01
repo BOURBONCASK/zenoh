@@ -229,6 +229,256 @@ fn should_resolve_the_key_of_a_token_undeclared_to_a_face_that_never_saw_it_decl
     );
 }
 
+/// A face whose transport owns its messages (a hand-over rule selects its link). What is
+/// written for such a face may wait in the transport while the link is slow, so it never names
+/// a key expression id that the peer declared: the peer retires its ids when it likes, and
+/// what waited would arrive naming an id that is gone, or that stands for another key by then.
+mod held_messages {
+    use zenoh_protocol::{
+        core::{Bound, Region, WhatAmI, WireExpr, EMPTY_EXPR_ID},
+        network::{declare::queryable::ext::QueryableInfoType, Mapping},
+    };
+
+    use super::super::{
+        try_init_tracing_subscriber, Connection, EstablishedConnection, FaceDef, Harness,
+        HarnessBuilder, MockFace,
+    };
+
+    /// The id that the peer declares, and its key expression.
+    const PEER_ID: u16 = 5;
+    const PEER_KEY: &str = "audit/key";
+
+    /// A router ("robot") with a session, linked to another router ("cloud") that has
+    /// declared [`PEER_ID`] for [`PEER_KEY`] on the link. `holds`: the transport of the robot's
+    /// face for the cloud owns its messages.
+    struct Uplink {
+        _robot: Harness,
+        _cloud: Harness,
+        link: EstablishedConnection,
+        session: MockFace,
+    }
+
+    impl Uplink {
+        fn new(holds: bool) -> Self {
+            try_init_tracing_subscriber();
+            let router = || {
+                HarnessBuilder::new()
+                    .mode(WhatAmI::Router)
+                    .subregions([Region::Local])
+                    .handover(holds)
+                    .build()
+            };
+            let (robot, cloud) = (router(), router());
+            let session = robot.new_session();
+            let mut link = Connection {
+                a: &robot,
+                b: &cloud,
+                a2b: FaceDef::default()
+                    .mode(WhatAmI::Router)
+                    .holds_messages(holds),
+                b2a: FaceDef::default().mode(WhatAmI::Router),
+            }
+            .establish();
+            link.bi_fwd();
+            // What the cloud declares arrives on the robot's face for it.
+            link.a2b.declare_keyexpr(None, PEER_ID, PEER_KEY);
+            Self {
+                _robot: robot,
+                _cloud: cloud,
+                link,
+                session,
+            }
+        }
+
+        /// The robot's face for the cloud: what the robot receives from the cloud is injected
+        /// here, and what the robot writes for the cloud is recorded here.
+        fn uplink(&self) -> &MockFace {
+            &self.link.a2b
+        }
+
+        /// The full key expression that `wire_expr`, written by the robot for the cloud,
+        /// stands for, when it names no id of the cloud.
+        fn own_key(&self, wire_expr: &WireExpr) -> Option<String> {
+            if wire_expr.scope == EMPTY_EXPR_ID {
+                return Some(wire_expr.suffix.to_string());
+            }
+            if wire_expr.mapping != Mapping::Sender {
+                return None;
+            }
+            // The last declaration of the id that the robot sent before.
+            self.uplink()
+                .recorder()
+                .keyexpr_mappings()
+                .into_iter()
+                .rev()
+                .find(|(id, _)| *id == wire_expr.scope)
+                .and_then(|(_, key)| key)
+                .map(|key| key + wire_expr.suffix.as_ref())
+        }
+    }
+
+    /// The id of the peer, with this suffix.
+    fn peer_key(suffix: &str) -> (u16, Mapping, String) {
+        (PEER_ID, Mapping::Receiver, suffix.to_string())
+    }
+
+    fn parts(wire_expr: &WireExpr) -> (u16, Mapping, String) {
+        (
+            wire_expr.scope,
+            wire_expr.mapping,
+            wire_expr.suffix.to_string(),
+        )
+    }
+
+    // A publication that a router forwards to a router that has declared an id for a prefix
+    // of its key is written with that id: the shortest key on the wire. This is what every
+    // face does whose transport does not hold messages, and it does not change.
+    #[test]
+    fn should_write_a_publication_with_an_expr_id_of_the_peer_on_any_other_face() {
+        let net = Uplink::new(false);
+        net.uplink().declare_subscriber(None, 0, "audit/**");
+
+        net.session.put("audit/key/x", vec![1]);
+
+        let sent = net.uplink().recorder().pushes();
+        assert_eq!(sent.len(), 1, "the publication has a route to the cloud");
+        assert_eq!(parts(&sent[0].wire_expr), peer_key("/x"));
+    }
+
+    #[test]
+    fn should_not_write_a_publication_with_an_expr_id_of_the_peer() {
+        let net = Uplink::new(true);
+        net.uplink().declare_subscriber(None, 0, "audit/**");
+
+        net.session.put("audit/key/x", vec![1]);
+
+        let sent = net.uplink().recorder().pushes();
+        assert_eq!(sent.len(), 1, "the publication has a route to the cloud");
+        assert_eq!(
+            net.own_key(&sent[0].wire_expr).as_deref(),
+            Some("audit/key/x"),
+            "written as {:?}",
+            parts(&sent[0].wire_expr)
+        );
+    }
+
+    #[test]
+    fn should_not_write_a_query_with_an_expr_id_of_the_peer() {
+        for holds in [false, true] {
+            let net = Uplink::new(holds);
+            let info = QueryableInfoType {
+                complete: true,
+                distance: 0,
+            };
+            net.uplink().declare_queryable(None, 0, "audit/**", info);
+
+            net.session.query(1, "audit/key/x");
+
+            let sent = net.uplink().recorder().requests();
+            assert_eq!(sent.len(), 1, "the query has a route to the cloud");
+            if holds {
+                assert_eq!(
+                    net.own_key(&sent[0].wire_expr).as_deref(),
+                    Some("audit/key/x"),
+                    "written as {:?}",
+                    parts(&sent[0].wire_expr)
+                );
+            } else {
+                assert_eq!(parts(&sent[0].wire_expr), peer_key("/x"));
+            }
+        }
+    }
+
+    // A declaration names a key expression too. One whose key starts where an id of the peer
+    // stands is written with that id on any other face; here it is written with an id of this
+    // node, declared in front of it, or in full.
+    #[test]
+    fn should_not_write_a_declaration_with_an_expr_id_of_the_peer() {
+        for holds in [false, true] {
+            let net = Uplink::new(holds);
+
+            net.session.declare_subscriber(None, 0, "audit/key/**");
+
+            let sent = net.uplink().recorder().subscribers();
+            assert_eq!(sent.len(), 1, "the subscription is declared to the cloud");
+            if holds {
+                assert_eq!(
+                    net.own_key(&sent[0].wire_expr).as_deref(),
+                    Some("audit/key/**"),
+                    "written as {:?}",
+                    parts(&sent[0].wire_expr)
+                );
+            } else {
+                assert_eq!(parts(&sent[0].wire_expr), peer_key("/**"));
+            }
+        }
+    }
+
+    // What this node has declared an id for is still written with that id: the sender of the
+    // transport keeps the retirement of such an id behind its uses.
+    #[test]
+    fn should_write_a_publication_with_an_expr_id_of_this_node() {
+        let net = Uplink::new(true);
+        net.uplink().declare_subscriber(None, 0, "audit/**");
+        net.session.declare_subscriber(None, 0, "audit/key/**");
+        let declared = net.uplink().recorder().subscribers()[0].wire_expr.clone();
+
+        net.session.put("audit/key/x", vec![1]);
+
+        let sent = net.uplink().recorder().pushes();
+        assert_eq!(sent.len(), 1, "the publication has a route to the cloud");
+        assert_eq!(
+            net.own_key(&sent[0].wire_expr).as_deref(),
+            Some("audit/key/x")
+        );
+        if declared.scope != EMPTY_EXPR_ID {
+            assert_eq!(
+                parts(&sent[0].wire_expr),
+                (declared.scope, Mapping::Sender, "/x".to_string())
+            );
+        }
+    }
+
+    // The same choice in a node that is a client of the router behind the link.
+    #[test]
+    fn should_not_write_with_an_expr_id_of_the_peer_as_a_client() {
+        for holds in [false, true] {
+            try_init_tracing_subscriber();
+            let client = Harness::new_client();
+            let router = client.new_face(
+                FaceDef::default()
+                    .region(Region::North)
+                    .remote_bound(Bound::South)
+                    .mode(WhatAmI::Router)
+                    .holds_messages(holds),
+            );
+            let session = client.new_session();
+            router.declare_keyexpr(None, PEER_ID, PEER_KEY);
+            router.declare_subscriber(None, 0, "audit/**");
+
+            session.put("audit/key/x", vec![1]);
+
+            let sent = router.recorder().pushes();
+            assert_eq!(
+                sent.len(),
+                1,
+                "a client sends its publications to its router"
+            );
+            if holds {
+                let key = &sent[0].wire_expr;
+                assert_eq!(
+                    (key.scope, key.suffix.as_ref()),
+                    (EMPTY_EXPR_ID, "audit/key/x"),
+                    "written as {:?}",
+                    parts(key)
+                );
+            } else {
+                assert_eq!(parts(&sent[0].wire_expr), peer_key("/x"));
+            }
+        }
+    }
+}
+
 mod router_mesh {
     use std::sync::Arc;
 

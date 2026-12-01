@@ -1065,6 +1065,9 @@ impl Harness {
             }),
         );
 
+        if cfg.holds_messages {
+            mock_inner.hold_messages();
+        }
         let demux = self
             .gateway
             .new_transport_unicast(mock_transport, cfg.region, cfg.remote_bound)
@@ -1089,6 +1092,9 @@ pub(crate) struct FaceDef {
     pub(crate) mode: WhatAmI,
     pub(crate) remote_bound: Bound,
     pub(crate) zid: ZenohIdProto,
+    /// The transport of the face owns its messages, as one whose link a hand-over rule
+    /// selects (default: it does not).
+    pub(crate) holds_messages: bool,
 }
 
 impl FaceDef {
@@ -1109,6 +1115,11 @@ impl FaceDef {
 
     pub(crate) fn zid(mut self, zid: ZenohIdProto) -> Self {
         self.zid = zid;
+        self
+    }
+
+    pub(crate) fn holds_messages(mut self, holds_messages: bool) -> Self {
+        self.holds_messages = holds_messages;
         self
     }
 }
