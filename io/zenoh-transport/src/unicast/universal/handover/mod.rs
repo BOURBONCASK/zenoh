@@ -116,7 +116,9 @@ pub(crate) const LOSS_CAPACITY: usize = 1024;
 pub(crate) const COMPLETION_CAPACITY: usize = 1024;
 /// What a sender asks of the allocator at most, whatever the traffic, besides its batch and
 /// outside every budget: the reports of unsent queries that wait for routing, and the room
-/// that its queues and tables keep when they are empty.
+/// that its queues and tables keep when they are empty. Nothing in the sender depends on it:
+/// it is the bound that the tests hold the sender to.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const SENDER_FIXED: usize =
     2 * COMPLETION_CAPACITY * size_of::<Undelivered>() + size_of::<Sender>() + 16 * 1024;
 

@@ -1138,6 +1138,20 @@ fn the_budgets_count_what_a_sender_holds() {
     );
 }
 
+// What a message is charged besides its bytes stays a few hundred bytes: the budgets of a
+// rule are sized in messages with these numbers.
+#[test]
+fn the_fixed_charges_are_a_few_hundred_bytes() {
+    println!(
+        "entry {ENTRY_CHARGE}, key use +{KEY_CHARGE}, undeclaration +{PARK_CHARGE}, query \
+         +{REQUEST_CHARGE} (and its head twice), loss record {LOSS_CHARGE}, fixed per sender \
+         {SENDER_FIXED}"
+    );
+    assert!((128..=384).contains(&ENTRY_CHARGE), "{ENTRY_CHARGE}");
+    assert!(KEY_CHARGE <= 128 && PARK_CHARGE <= 256 && REQUEST_CHARGE <= 512);
+    assert!(LOSS_CHARGE <= 192);
+}
+
 // A message that is refused for its budget asks nothing of the allocator: the room is taken
 // before anything is made for the message.
 #[test]
