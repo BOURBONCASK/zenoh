@@ -695,6 +695,10 @@
           /// when they do not fit their reserve, or wait longer than `control_max_age_ms`, the
           /// transport is closed, as it is when nothing is written for `wait_before_close`.
           ///
+          /// A message for a selected link may wait there, so it never names a key expression id
+          /// that the peer declared: it names an id that this node declared, or carries its key
+          /// expression in full. A small message can be longer on a selected link than on another.
+          ///
           /// Supported: QUIC links (all priorities go on one stream) of transports with QoS, one
           /// link, without shared memory and without lowlatency. `wait_before_close` must be
           /// positive. A rule for anything else is refused at start-up; a selected link that turns
