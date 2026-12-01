@@ -3238,3 +3238,171 @@ fn queries_wake_a_sender_when_their_encoding_fills_the_batch() {
     );
     assert!(rig.pump(5) >= 1);
 }
+
+// What the task has taken and not yet sorted does not wait for a timer: a step lets a batch
+// fill only when everything that was handed over before it is in the queues. Here a step's
+// worth of queries that are given up at once is in front of a message of a higher priority;
+// the step that gave the queries up must not sleep on the message.
+#[test]
+fn what_is_not_sorted_yet_does_not_wait_for_the_timer() {
+    let high = Priority::InteractiveHigh;
+    let mut rig = Rig::new(batching());
+    stream(&mut rig, DATA);
+    for rid in 0..task::QUANTUM as RequestId {
+        rig.admit_until(&query(rid, None), 5, 5).unwrap();
+    }
+    rig.admit(&put(high, 30), 5).unwrap();
+    assert!(
+        rig.pump(5) >= 1,
+        "a message that the task had taken waited for the timer of a lower priority"
+    );
+    assert!(rig.seen().contains(&Seen::Put(high, 30, 0)));
+    assert_eq!(rig.sender.status().expired, task::QUANTUM);
+}
+
+// A message that is handed over between the moment the task took what was handed over and the
+// moment it begins to wait is not among what the wait was decided from, and is not counted
+// by the sender as handed over during the wait either. It has woken the task: the wake-up is
+// there when the task begins to wait, and the step that follows takes the message.
+#[test]
+fn a_message_handed_over_before_the_wait_began_has_woken_the_task() {
+    let high = Priority::InteractiveHigh;
+    let mut rig = Rig::new(batching());
+    one_by_one(&mut rig, DATA, 4);
+    // A step's worth of queries that are given up at once, and a publication behind them:
+    // the first step takes them all, sorts and gives up the queries, and asks for another.
+    for rid in 0..task::QUANTUM as RequestId {
+        rig.admit_until(&query(rid, None), 5, 5).unwrap();
+    }
+    rig.admit(&put(DATA, 10), 5).unwrap();
+    let now = rig.at(5);
+    assert!(matches!(rig.task.as_mut().unwrap().step(now), Step::Again));
+    let _ = woken(&rig.sender);
+    // Handed over now. The second step sorts the publication and begins to wait for the
+    // batch of its priority without having looked at what was handed over since the first.
+    rig.admit(&put(high, 30), 5).unwrap();
+    assert!(matches!(
+        rig.task.as_mut().unwrap().step(now),
+        Step::Idle(Some(at)) if at == rig.t0 + Duration::from_millis(FILL_MS)
+    ));
+    assert!(
+        woken(&rig.sender),
+        "a message that the wait was decided without has not woken the task"
+    );
+    assert_eq!(rig.pump(5), 1);
+    assert_eq!(
+        rig.seen()[4..],
+        [Seen::Put(high, 30, 0), Seen::Put(DATA, 10, 0)]
+    );
+}
+
+// "Less than a batch" is counted in the bytes of the messages, without what a batch adds to
+// them (the header of a frame). Messages that leave a batch short of one byte wait like any
+// batch that is not full, although one batch does not take them: the first goes when the
+// wait is over, the second with the next batch that its priority may begin. Neither waits as
+// long as the time limit.
+#[test]
+fn a_batch_is_measured_without_its_frame_headers() {
+    let mut rig = Rig::new(batching());
+    stream(&mut rig, DATA);
+    let _ = woken(&rig.sender);
+    let room = MTU as usize - encoded_len(put(DATA, 10).as_ref());
+    let size = (1..room)
+        .rev()
+        .find(|size| encoded_len(put(DATA, *size).as_ref()) == room - 1)
+        .unwrap();
+    rig.admit(&put(DATA, size), 5).unwrap();
+    assert!(!woken(&rig.sender));
+    assert_eq!(rig.pump(5), 0);
+    assert_eq!(rig.pump(FILL_MS), 1);
+    assert_eq!(rig.seen().len(), 5);
+    assert_eq!(rig.pump(FILL_MS + 1), 1);
+    assert_eq!(rig.seen().len(), 6);
+}
+
+// A query that is handed over while the task lets a batch of its priority fill does not wake
+// it, and the task had set its timer without it. When its routing branch ends before the
+// timer, the query is given up when the wait is over: later than the end of its branch by
+// less than the time limit, and it is never started.
+#[test]
+fn a_query_handed_over_during_a_wait_is_given_up_when_the_wait_is_over() {
+    let mut rig = Rig::new(batching());
+    stream(&mut rig, DATA);
+    let _ = woken(&rig.sender);
+    rig.admit_until(&query(7, None), 5, 6).unwrap();
+    assert!(!woken(&rig.sender));
+    assert!(rig.undelivered().is_empty());
+    assert_eq!(rig.pump(FILL_MS), 1);
+    assert_eq!(rig.seen().len(), 5);
+    assert!(!rig.seen().contains(&Seen::Request(7)));
+    assert_eq!(rig.undelivered(), [(7, UndeliveredReason::Expired)]);
+    assert_eq!(rig.used(), 0);
+}
+
+// A close that a producer asks for while the task lets a batch fill wakes the task, whatever
+// the priority of the message that overflowed the reserve.
+#[test]
+fn a_close_wakes_a_sender_that_lets_a_batch_fill() {
+    let mut rig = Rig::new(batching());
+    stream(&mut rig, DATA);
+    let _ = woken(&rig.sender);
+    // Finals of the priority of the stream: they wait with it, until the reserve is full.
+    let mut finals = 0;
+    while rig.admit(&fin(finals), 5).is_ok() {
+        finals += 1;
+        assert!(!woken(&rig.sender), "final {finals} woke the task");
+        assert!((finals as usize) < task::QUANTUM - 2);
+    }
+    assert!(finals >= 8, "{finals}");
+    assert!(woken(&rig.sender), "the close did not wake the task");
+    assert!(!rig.start_write(5));
+    assert_eq!(rig.closed, Some(CloseReason::ReserveOverflow));
+}
+
+// Stopping the queries wakes a task that lets a batch fill. The queries that were stopped are
+// returned at once, never written and not reported a second time; what the task holds of
+// them it gives back when it next builds a batch, which is when the wait is over.
+#[test]
+fn stopping_the_queries_wakes_a_sender_that_lets_a_batch_fill() {
+    let mut rig = Rig::new(batching());
+    stream(&mut rig, DATA);
+    rig.admit_until(&query(7, None), 5, 1_000).unwrap();
+    assert_eq!(rig.pump(5), 0);
+    let _ = woken(&rig.sender);
+    let stopped: Vec<_> = rig
+        .sender
+        .stop_requests()
+        .into_iter()
+        .map(|u| (u.rid, u.reason))
+        .collect();
+    assert_eq!(stopped, [(7, UndeliveredReason::NotDelivered)]);
+    assert!(
+        woken(&rig.sender),
+        "stopping the queries did not wake the task"
+    );
+    assert_eq!(rig.pump(5), 0);
+    assert!(rig.used() > 0);
+    assert_eq!(rig.pump(FILL_MS), 1);
+    assert_eq!(rig.seen().len(), 5);
+    assert!(rig.undelivered().is_empty());
+    assert_eq!(rig.used(), 0);
+    assert_eq!(rig.task.as_ref().unwrap().nodes(), 0);
+}
+
+// Without QoS a transport has one queue, and so one history of batches: a declaration waits
+// with a stream of publications like any message of the priority of a stream, for less than
+// the time limit.
+#[test]
+fn without_qos_a_declaration_waits_with_the_stream() {
+    let mut rig = Rig::new(HandoverConf {
+        is_qos: false,
+        ..batching()
+    });
+    stream(&mut rig, DATA);
+    let _ = woken(&rig.sender);
+    rig.admit(&declare_key(3), 5).unwrap();
+    assert!(!woken(&rig.sender));
+    assert_eq!(rig.pump(5), 0);
+    assert_eq!(rig.pump(FILL_MS), 1);
+    assert_eq!(rig.seen().len(), 6);
+}
