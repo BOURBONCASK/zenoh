@@ -2344,6 +2344,70 @@ fn a_step_discards_a_bounded_number_of_expired_messages() {
     assert_eq!(rig.task.as_ref().unwrap().nodes(), 0);
 }
 
+// A queue is one block of pointers: an entry that is taken out of its middle moves those
+// between its place and the nearer end of the queue. A step that gives up queries whose
+// branch has ended, deep in a long queue, counts what it moves: it takes out as many as move
+// a bounded number of pointers together, not sixty-four however far each one moves. The rest
+// is given up in the next steps, and the sender asks to be called for them at once.
+#[test]
+fn a_step_moves_a_bounded_part_of_a_long_queue() {
+    /// The queries on either side of those that are given up: one removal moves that many
+    /// pointers, four times what a step moves otherwise.
+    const SIDE: usize = 4 * task::QUANTUM * task::QUANTUM;
+    const EARLY: usize = 100;
+    let mut rig = Rig::new(HandoverConf {
+        data_bytes: 64 << 20,
+        ..conf()
+    });
+    rig.admit(&put(DATA, 900), 0).unwrap();
+    assert!(rig.start_write(0));
+    let mut rid = 0;
+    let mut ask = |rig: &Rig, n: usize, branch_end_ms: Option<u64>| {
+        for _ in 0..n {
+            rid += 1;
+            match branch_end_ms {
+                Some(end) => rig.admit_until(&query(rid, None), 0, end).unwrap(),
+                None => rig.admit(&query(rid, None), 0).unwrap(),
+            }
+        }
+    };
+    ask(&rig, SIDE, None);
+    ask(&rig, EARLY, Some(50));
+    ask(&rig, SIDE, None);
+    assert!(!rig.start_write(0));
+    assert_eq!(rig.task.as_ref().unwrap().nodes(), 2 * SIDE + EARLY + 1);
+
+    // The branches of the hundred in the middle have ended; the others have their age left.
+    let now = rig.at(60);
+    let mut steps = 0;
+    while rig.sender.status().expired < EARLY {
+        let before = rig.sender.status().expired;
+        let Step::Idle(next) = rig.task.as_mut().unwrap().step(now) else {
+            panic!("the link is writing, and nothing closes the sender");
+        };
+        let given_up = rig.sender.status().expired - before;
+        assert!(
+            given_up <= 1,
+            "{given_up} queries taken out of the middle of {} in one step",
+            2 * SIDE + EARLY
+        );
+        if rig.sender.status().expired < EARLY {
+            assert!(next.is_some_and(|next| next <= now), "the rest waits");
+        }
+        steps += 1;
+        assert!(steps <= 2 * EARLY, "the queries are not given up");
+    }
+    assert_eq!(rig.task.as_ref().unwrap().nodes(), 2 * SIDE + 1);
+    let reported = rig.undelivered();
+    assert_eq!(reported.len(), EARLY);
+    assert!(reported
+        .iter()
+        .all(
+            |(rid, reason)| (SIDE as u32 + 1..=(SIDE + EARLY) as u32).contains(rid)
+                && *reason == UndeliveredReason::Expired
+        ));
+}
+
 // The oldest of the undeclarations that wait decides when the transport is closed for the age
 // of a control message; when it has gone, the next one does.
 #[test]

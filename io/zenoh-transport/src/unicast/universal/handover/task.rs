@@ -89,6 +89,15 @@ fn trim<T>(queue: &mut VecDeque<T>) {
     }
 }
 
+/// What taking an entry out of a queue at `at` counts for in a step, besides the entry
+/// itself. A queue is one block of pointers: those between `at` and the nearer end of the
+/// queue are moved. They count as one entry for each [`QUANTUM`] of them, so that a step which
+/// takes entries out of the middle of a long queue moves a bounded number of pointers, and
+/// what one removal moves on top.
+fn moved(queue: &VecDeque<Box<Entry>>, at: usize) -> usize {
+    at.min(queue.len().saturating_sub(at)) / QUANTUM
+}
+
 #[derive(Default)]
 struct Lane {
     /// Every entry of the queue is charged to a budget: one that is discarded leaves the
@@ -560,6 +569,7 @@ impl SenderTask {
                 }
             }
             if lane.queue.get(low).is_some_and(|entry| entry.seq == seq) {
+                budget = budget.saturating_sub(moved(&lane.queue, low));
                 if let Some(entry) = lane.queue.remove(low) {
                     trim(&mut lane.queue);
                     self.sender.counters.expired.fetch_add(1, Ordering::Relaxed);
@@ -582,8 +592,9 @@ impl SenderTask {
                 if entry.admitted + max_age > now {
                     break;
                 }
-                budget -= 1;
+                // As much is moved again when an error reply takes the place of a reply.
                 let at = lane.swept;
+                budget = budget.saturating_sub(1 + 2 * moved(&lane.queue, at));
                 let Some(entry) = lane.queue.remove(at) else {
                     break;
                 };
