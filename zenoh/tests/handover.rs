@@ -622,7 +622,16 @@ async fn replies_dropped_on_a_stalled_uplink_are_announced_through_access_contro
     dropped_replies_are_announced(&[("access_control", access_control.to_string())], true).await;
 }
 
+/// The two tests of dropped replies run one at a time. The nodes of every test in this
+/// process share the reading threads of the Zenoh runtime (two by default). The cloud router
+/// of these tests has no rule: the thread on which it reads the replies waits for the link
+/// to the one who asked, as on any unselected link. Two such tests at once can hold both
+/// reading threads while the readers of the two askers wait for one of them, until the
+/// routers give their links up; under `cargo nextest` each test has its own process.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn dropped_replies_are_announced(cloud_changes: &[(&str, String)], access_control: bool) {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let pair = pair(
         r#"{ link_protocols: ["tcp"], data_bytes: 2097152 }"#,
         cloud_changes,
