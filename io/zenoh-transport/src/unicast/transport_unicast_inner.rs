@@ -100,6 +100,35 @@ pub(crate) trait TransportUnicastTrait: Send + Sync {
     /// Returns if the message has successfully been sent.
     fn schedule(&self, msg: NetworkMessageMut) -> ZResult<bool>;
 
+    /// Schedules a query with the end of its routing branch.
+    fn schedule_request(
+        &self,
+        msg: NetworkMessageMut,
+        _lifetime: &crate::unicast::RequestLifetime,
+    ) -> ZResult<bool> {
+        self.schedule(msg)
+    }
+
+    /// Stops the queries of the transport and returns those that it took and did not start
+    /// (see [`TransportUnicast::stop_requests`](crate::unicast::TransportUnicast)). A
+    /// transport that does not own its messages has none.
+    fn stop_requests(&self) -> Vec<crate::unicast::Undelivered> {
+        Vec::new()
+    }
+
+    /// What the owned sender of the transport holds and has done. `None` when no hand-over
+    /// rule selects the link of the transport.
+    fn handover_status(&self) -> Option<crate::unicast::HandoverStatus> {
+        None
+    }
+
+    /// True when a hand-over rule selects the link of the transport: a message that is
+    /// scheduled may wait in the sender of the transport, for as long as its age limit
+    /// allows (see [`TransportUnicast::holds_messages`](crate::unicast::TransportUnicast)).
+    fn holds_messages(&self) -> bool {
+        false
+    }
+
     /*************************************/
     /*            TERMINATION            */
     /*************************************/

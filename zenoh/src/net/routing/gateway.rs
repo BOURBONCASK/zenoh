@@ -272,6 +272,9 @@ impl Gateway {
         let tables = &mut *wtables;
 
         let whatami = transport.get_whatami()?;
+        // Decided by the transport before it announces itself, once: see
+        // `FaceState::own_keys_only`.
+        let own_keys_only = transport.holds_messages()?;
         let fid = tables.data.new_face_id();
         let zid = transport.get_zid()?;
         let this_zid = tables.data.zid;
@@ -296,6 +299,7 @@ impl Gateway {
                     tables.hats.map_ref(|hat| hat.new_face()),
                 )
                 .whatami(whatami)
+                .own_keys_only(own_keys_only)
                 .ingress_interceptors(ingress.clone());
 
                 #[cfg(feature = "stats")]

@@ -209,6 +209,14 @@ pub struct FaceState {
     pub(crate) hats: RegionMap<Box<dyn Any + Send + Sync>>,
     pub(crate) task_controller: TaskController,
     pub(crate) is_local: bool,
+    /// The transport of this face owns its messages
+    /// ([`TransportUnicast::holds_messages`](zenoh_transport::unicast::TransportUnicast)): a
+    /// message written for it may wait there, so it never refers to a key expression id that
+    /// the peer declared. The peer retires its ids when it likes, and what waits would then
+    /// arrive naming an id that is gone, or one that has been given to another key expression.
+    /// Such a face is written its own ids ([`Mapping::Sender`]), whose retirement its sender
+    /// keeps in order with their uses, or full key expressions.
+    pub(crate) own_keys_only: bool,
     #[cfg(feature = "stats")]
     pub(crate) stats: Option<zenoh_stats::TransportStats>,
 }
@@ -244,6 +252,7 @@ impl FaceStateBuilder {
             hats,
             task_controller: TaskController::default(),
             is_local: false,
+            own_keys_only: false,
             #[cfg(feature = "stats")]
             stats: None,
         })
@@ -269,6 +278,12 @@ impl FaceStateBuilder {
 
     pub(crate) fn local(mut self, is_local: bool) -> Self {
         self.0.is_local = is_local;
+        self
+    }
+
+    /// See [`FaceState::own_keys_only`].
+    pub(crate) fn own_keys_only(mut self, own_keys_only: bool) -> Self {
+        self.0.own_keys_only = own_keys_only;
         self
     }
 

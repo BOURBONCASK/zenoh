@@ -29,6 +29,10 @@ use std::{
 #[cfg(feature = "transport_multilink")]
 use establishment::ext::auth::ZPublicKey;
 pub use manager::*;
+pub use universal::handover::{
+    HandoverStatus, RequestLifetime, Rules as HandoverRules, RulesStatus as HandoverRulesStatus,
+    Undelivered, UndeliveredReason, QUERY_EXPIRED, QUERY_NOT_DELIVERED, REPLIES_DROPPED,
+};
 use zenoh_core::zcondfeat;
 use zenoh_link::Link;
 use zenoh_protocol::{
@@ -141,6 +145,56 @@ impl TransportUnicast {
     pub fn schedule(&self, message: NetworkMessageMut) -> ZResult<bool> {
         let transport = self.get_inner()?;
         transport.schedule(message)
+    }
+
+    /// What the owned sender of this transport holds and has done. `None` when no hand-over
+    /// rule selects its link.
+    pub fn get_handover_status(&self) -> ZResult<Option<HandoverStatus>> {
+        let transport = self.get_inner()?;
+        Ok(transport.handover_status())
+    }
+
+    /// True when this transport owns its messages: a hand-over rule selects its link, and
+    /// what is scheduled may wait in its sender while the link is slow. It is decided when
+    /// the first link of the transport is added, before the transport is announced to its
+    /// handler, and does not change.
+    ///
+    /// A message that waits can outlive what it refers to at the peer. The sender keeps the
+    /// order between the uses of a key expression id that this node declared and the
+    /// undeclaration of that id; it knows nothing of the ids that the peer declared, which
+    /// the peer retires when it likes. Whoever writes messages for such a transport refers to
+    /// its own ids or to full key expressions only.
+    pub fn holds_messages(&self) -> ZResult<bool> {
+        let transport = self.get_inner()?;
+        Ok(transport.holds_messages())
+    }
+
+    /// Schedules a query with the end of its routing branch. A transport that owns its
+    /// messages does not start the query at or after that instant, and reports it through
+    /// [`TransportPeerEventHandler::handle_undelivered`](crate::TransportPeerEventHandler)
+    /// when it is not sent. On other transports this is [`TransportUnicast::schedule`].
+    #[inline(always)]
+    pub fn schedule_request(
+        &self,
+        message: NetworkMessageMut,
+        lifetime: &RequestLifetime,
+    ) -> ZResult<bool> {
+        let transport = self.get_inner()?;
+        transport.schedule_request(message, lifetime)
+    }
+
+    /// For a handler that is about to end the pending queries of this transport, while the
+    /// transport may still be running: no query is started from here on, and the queries that
+    /// the transport took and did not start are returned, with those that it had not yet
+    /// reported through
+    /// [`TransportPeerEventHandler::handle_undelivered`](crate::TransportPeerEventHandler).
+    /// A query that is not returned had started: it may execute.
+    ///
+    /// Never waits for the link or for a task of the transport. Empty on a transport that
+    /// does not own its messages.
+    pub fn stop_requests(&self) -> ZResult<Vec<Undelivered>> {
+        let transport = self.get_inner()?;
+        Ok(transport.stop_requests())
     }
 
     #[inline(always)]

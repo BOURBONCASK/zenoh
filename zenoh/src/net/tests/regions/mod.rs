@@ -29,6 +29,7 @@ mod forwarding;
 mod interest;
 mod nodeidx_reuse;
 mod oam;
+mod undelivered;
 
 use std::{
     any::Any,
@@ -99,13 +100,24 @@ pub(crate) enum Message {
 /// All messages are stored as [`Message`] variants in arrival order.
 pub(crate) struct RecordingPrimitives {
     messages: Mutex<Vec<Message>>,
+    /// Called with each reply, after it is recorded and on the thread that delivers it: a test
+    /// holds that thread there for as long as it needs.
+    on_response: Mutex<Option<ResponseHook>>,
 }
+
+pub(crate) type ResponseHook = Arc<dyn Fn(&Response) + Send + Sync>;
 
 impl RecordingPrimitives {
     pub(crate) fn new() -> Self {
         Self {
             messages: Mutex::new(Vec::new()),
+            on_response: Mutex::new(None),
         }
+    }
+
+    /// Sets what is called with each reply delivered to this face (see `on_response`).
+    pub(crate) fn on_response(&self, hook: Option<ResponseHook>) {
+        *self.on_response.lock().unwrap() = hook;
     }
 
     pub(crate) fn with_messages<F, T>(&self, f: F) -> T
@@ -442,6 +454,10 @@ impl Primitives for RecordingPrimitives {
             .lock()
             .unwrap()
             .push(Message::Response(msg.clone()));
+        let hook = self.on_response.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(msg);
+        }
     }
 
     fn send_response_final(&self, msg: &mut ResponseFinal) {
@@ -782,6 +798,11 @@ impl MockFace {
     }
 
     /// Access the recorder to inspect what the gateway has delivered to this face.
+    /// The mock transport of a remote face.
+    pub(crate) fn transport(&self) -> &MockTransportUnicastInner {
+        self._data.as_ref().expect("a remote face")
+    }
+
     pub(crate) fn recorder(&self) -> &RecordingPrimitives {
         &self.recorder
     }
@@ -800,6 +821,7 @@ pub(crate) struct HarnessBuilder {
     start_runtime: bool,
     start_adminspace: bool,
     manual_tree_computation: bool,
+    handover: bool,
 }
 
 impl HarnessBuilder {
@@ -811,7 +833,28 @@ impl HarnessBuilder {
             start_runtime: true,
             start_adminspace: false,
             manual_tree_computation: false,
+            handover: false,
         }
+    }
+
+    /// Give the configuration a rule that selects links for hand-over (default: none), as a
+    /// process has whose links can refuse a query.
+    pub(crate) fn handover(mut self, handover: bool) -> Self {
+        self.handover = handover;
+        self
+    }
+
+    fn base_config(&self) -> Config {
+        let mut config = Config::default();
+        if self.handover {
+            config
+                .insert_json5(
+                    "transport/link/tx/queue/handover",
+                    r#"{ links: [{ link_protocols: ["quic"] }] }"#,
+                )
+                .unwrap();
+        }
+        config
     }
 
     /// Set the [`WhatAmI`] mode of this harness.
@@ -870,7 +913,7 @@ impl HarnessBuilder {
 
     fn build_harness(self) -> Harness {
         if self.start_runtime {
-            let mut config = Config::default();
+            let mut config = self.base_config();
             if let Some(zid) = self.zid {
                 config.set_id(Some(zid)).unwrap();
             }
@@ -902,7 +945,7 @@ impl HarnessBuilder {
                 _runtime: Some(runtime),
             }
         } else {
-            let mut config = Config::default().expanded();
+            let mut config = self.base_config().expanded();
             if let Some(zid) = self.zid {
                 config.set_id(Some(zid)).unwrap();
             }
@@ -1022,6 +1065,9 @@ impl Harness {
             }),
         );
 
+        if cfg.holds_messages {
+            mock_inner.hold_messages();
+        }
         let demux = self
             .gateway
             .new_transport_unicast(mock_transport, cfg.region, cfg.remote_bound)
@@ -1046,6 +1092,9 @@ pub(crate) struct FaceDef {
     pub(crate) mode: WhatAmI,
     pub(crate) remote_bound: Bound,
     pub(crate) zid: ZenohIdProto,
+    /// The transport of the face owns its messages, as one whose link a hand-over rule
+    /// selects (default: it does not).
+    pub(crate) holds_messages: bool,
 }
 
 impl FaceDef {
@@ -1066,6 +1115,11 @@ impl FaceDef {
 
     pub(crate) fn zid(mut self, zid: ZenohIdProto) -> Self {
         self.zid = zid;
+        self
+    }
+
+    pub(crate) fn holds_messages(mut self, holds_messages: bool) -> Self {
+        self.holds_messages = holds_messages;
         self
     }
 }

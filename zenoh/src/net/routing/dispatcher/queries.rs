@@ -12,9 +12,10 @@
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
 use std::{
+    any::Any,
     ops::Not,
     sync::{Arc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -33,6 +34,7 @@ use zenoh_protocol::{
     zenoh::{self, ResponseBody},
 };
 use zenoh_sync::get_mut_unchecked;
+use zenoh_transport::unicast::{RequestLifetime, Undelivered, UndeliveredReason};
 use zenoh_util::Timed;
 
 use super::{
@@ -56,6 +58,9 @@ pub(crate) struct Query {
     src_face: Arc<FaceState>,
     src_qid: RequestId,
     src_qos: response::ext::QoSType,
+    /// The key expression of the query, kept only when a link of this process can refuse the
+    /// query (see `TablesData::handover`): the error reply that says so carries it.
+    src_key: Option<Arc<str>>,
 }
 
 impl Face {
@@ -225,10 +230,14 @@ impl Face {
 
                 let queries_lock = zwrite!(self.tables.queries_lock);
 
+                let handover = rtables.data.handover;
                 let query = Arc::new(Query {
                     src_face: self.state.clone(),
                     src_qid: msg.id,
                     src_qos: msg.ext_qos,
+                    src_key: handover
+                        .then(|| expr.key_expr().map(|key| Arc::from(key.as_str())))
+                        .flatten(),
                 });
 
                 let src_face = &self.state;
@@ -262,6 +271,15 @@ impl Face {
                     self.compute_final_route(msg.ext_target, &mut builder, &query, &qabls, filter);
                 }
 
+                // What identifies the branches of this query: to the clean-up task of each of
+                // them, and to a transport that owns its messages. A weak reference does not
+                // keep the query from being finalized.
+                let incarnation = Arc::downgrade(&query);
+                let branch = handover.then(|| {
+                    let branch: Weak<dyn Any + Send + Sync> = incarnation.clone();
+                    branch
+                });
+
                 // NOTE: it's important to drop the `Arc<Query>` object immediately otherwise
                 // a ResponseFinal from a local queryable won't finalize the query,
                 // this is because `Arc::strong_count(&query)` would always be > 1.
@@ -270,6 +288,11 @@ impl Face {
                 let timeout = msg
                     .ext_timeout
                     .unwrap_or(rtables.data.queries_default_timeout);
+                // Taken before the clean-up tasks are spawned: no branch outlives it.
+                let lifetime = branch.map(|branch| RequestLifetime {
+                    expiry: RequestLifetime::end(Instant::now(), timeout),
+                    branch: Some(branch),
+                });
 
                 #[cfg(feature = "unstable")]
                 let weak_runtime = rtables.data.runtime.clone();
@@ -301,6 +324,7 @@ impl Face {
                             &dir.dst_face,
                             &self.tables,
                             rid,
+                            &incarnation,
                             msg.ext_qos,
                             timeout,
                         );
@@ -337,8 +361,15 @@ impl Face {
                                 zenoh_protocol::network::timestamp_stack::interception_point::ROUTE,
                             );
                         }
-                        if dir.dst_face.primitives.send_request(msg) {
-                            #[cfg(feature = "stats")]
+                        #[allow(unused_variables)] // Used when stats feature is enabled
+                        let sent = match &lifetime {
+                            Some(lifetime) => {
+                                dir.dst_face.primitives.send_routed_request(msg, lifetime)
+                            }
+                            None => dir.dst_face.primitives.send_request(msg),
+                        };
+                        #[cfg(feature = "stats")]
+                        if sent {
                             payload_observer.observe_payload(zenoh_stats::Tx, &dir.dst_face, msg);
                         }
                     }
@@ -437,8 +468,17 @@ struct QueryCleanup {
     tables: Arc<TablesLock>,
     face: Weak<FaceState>,
     qid: RequestId,
+    /// The query this task was started for. A request id is used again on its face after the
+    /// branch has ended (and, in time, after the ids have wrapped): the task ends the branch of
+    /// this query, never whatever is pending under its id.
+    query: Weak<Query>,
     qos: response::ext::QoSType,
     timeout: Duration,
+}
+
+/// True if `pending` is the query that `incarnation` was taken from.
+fn is_incarnation(pending: &Arc<Query>, incarnation: &Weak<Query>) -> bool {
+    std::ptr::eq(Arc::as_ptr(pending), incarnation.as_ptr())
 }
 
 impl QueryCleanup {
@@ -446,6 +486,7 @@ impl QueryCleanup {
         face: &Arc<FaceState>,
         tables_ref: &Arc<TablesLock>,
         qid: u32,
+        query: &Weak<Query>,
         qos: response::ext::QoSType,
         timeout: Duration,
     ) {
@@ -453,11 +494,16 @@ impl QueryCleanup {
             tables: tables_ref.clone(),
             face: Arc::downgrade(face),
             qid,
+            query: query.clone(),
             qos,
             timeout,
         };
         let queries_lock = zread!(tables_ref.queries_lock);
-        if let Some((_, cancellation_token)) = face.pending_queries.get(&qid) {
+        if let Some((_, cancellation_token)) = face
+            .pending_queries
+            .get(&qid)
+            .filter(|(pending, _)| is_incarnation(pending, query))
+        {
             let c_cancellation_token = cancellation_token.clone();
             drop(queries_lock);
             face.task_controller
@@ -471,15 +517,75 @@ impl QueryCleanup {
     }
 }
 
+/// The clean-up task of the query that is pending under `qid` now, as routing started it when
+/// it made the query pending: calling what is returned is its timeout firing, whenever that
+/// is, and whatever is pending under `qid` then.
+#[cfg(all(test, feature = "test"))]
+pub(crate) fn query_timeout(
+    tables: &Arc<TablesLock>,
+    face: &Arc<FaceState>,
+    qid: RequestId,
+    qos: response::ext::QoSType,
+) -> impl FnOnce() + Send {
+    let query = {
+        let _queries_lock = zread!(tables.queries_lock);
+        face.pending_queries
+            .get(&qid)
+            .map(|(pending, _)| Arc::downgrade(pending))
+            .unwrap_or_default()
+    };
+    let mut cleanup = QueryCleanup {
+        tables: tables.clone(),
+        face: Arc::downgrade(face),
+        qid,
+        query,
+        qos,
+        timeout: Duration::ZERO,
+    };
+    move || futures::executor::block_on(cleanup.run())
+}
+
+/// Runs what the clean-up task of the query that is pending under `qid` runs when its timeout
+/// fires.
+#[cfg(all(test, feature = "test"))]
+pub(crate) fn run_query_timeout(
+    tables: &Arc<TablesLock>,
+    face: &Arc<FaceState>,
+    qid: RequestId,
+    qos: response::ext::QoSType,
+) {
+    query_timeout(tables, face, qid, qos)()
+}
+
 #[async_trait]
 impl Timed for QueryCleanup {
     async fn run(&mut self) {
         if let Some(mut face) = self.face.upgrade() {
+            // The branch is taken first, and only if the pending query of this id is still
+            // the one this task was started for. Whoever else ends a branch (the final of the
+            // queryable, the close of the face, a transport that did not send the query) takes
+            // it under the same lock: exactly one of them does, and this task says "Timeout"
+            // only for a branch that it ends itself.
+            let claimed = {
+                let _queries_lock = zwrite!(self.tables.queries_lock);
+                let pending = &mut get_mut_unchecked(&mut face).pending_queries;
+                if pending
+                    .get(&self.qid)
+                    .is_some_and(|(pending, _)| is_incarnation(pending, &self.query))
+                {
+                    pending.remove(&self.qid)
+                } else {
+                    None
+                }
+            };
+            let Some(query) = claimed else {
+                return;
+            };
             let ext_respid = Some(response::ext::ResponderIdType {
                 zid: face.zid,
                 eid: 0,
             });
-            route_send_response(
+            send_response_of(
                 &self.tables,
                 &mut face,
                 &mut Response {
@@ -499,23 +605,17 @@ impl Timed for QueryCleanup {
                     // TODO: Maybe this should be set?
                     ext_ts_stack: None,
                 },
+                Some(&query.0),
             );
-            let queries_lock = zwrite!(self.tables.queries_lock);
-            if let Some(query) = get_mut_unchecked(&mut face)
-                .pending_queries
-                .remove(&self.qid)
-            {
-                drop(queries_lock);
-                tracing::warn!(
-                    "{}:{} Didn't receive final reply for query {}:{}: Timeout({:#?})!",
-                    face,
-                    self.qid,
-                    query.0.src_face,
-                    query.0.src_qid,
-                    self.timeout,
-                );
-                finalize_pending_query(query);
-            }
+            tracing::warn!(
+                "{}:{} Didn't receive final reply for query {}:{}: Timeout({:#?})!",
+                face,
+                self.qid,
+                query.0.src_face,
+                query.0.src_qid,
+                self.timeout,
+            );
+            finalize_pending_query(query);
         }
     }
 }
@@ -553,6 +653,18 @@ pub(crate) fn route_send_response(
     face: &mut Arc<FaceState>,
     msg: &mut Response,
 ) {
+    send_response_of(tables_ref, face, msg, None)
+}
+
+/// Sends a reply that came from `face`, or that is made for it, to the one who asked.
+/// `claimed`: the query of the reply, when its branch on `face` has been taken out of the
+/// pending queries already; otherwise the pending query of `msg.rid` is the one.
+fn send_response_of(
+    tables_ref: &Arc<TablesLock>,
+    face: &mut Arc<FaceState>,
+    msg: &mut Response,
+    claimed: Option<&Arc<Query>>,
+) {
     let tables = zread!(tables_ref.tables);
     #[cfg(feature = "unstable")]
     let weak_runtime = tables.data.runtime.clone();
@@ -571,11 +683,14 @@ pub(crate) fn route_send_response(
             #[cfg(feature = "stats")]
             payload_observer.observe_payload(zenoh_stats::Rx, face, msg);
             let queries_lock = zread!(tables_ref.queries_lock);
-            match face
-                .pending_queries
-                .get(&msg.rid)
-                .map(|(q, _)| q.as_ref().clone())
-            {
+            let query = match claimed {
+                Some(query) => Some(query.as_ref().clone()),
+                None => face
+                    .pending_queries
+                    .get(&msg.rid)
+                    .map(|(q, _)| q.as_ref().clone()),
+            };
+            match query {
                 Some(query) => {
                     if let Some(expr) = expr {
                         // TODO: consider to optimize keyexpr for 2.0 ?
@@ -653,6 +768,99 @@ pub(crate) fn route_send_response_final(
             finalize_pending_query(query);
         }
         None => tracing::warn!("{}:{} Route final reply: Query not found!", face, qid),
+    }
+}
+
+/// A branch of a query that the transport of its face did not send, taken out of the pending
+/// queries of the face: nothing else ends it any more.
+pub(crate) struct ClaimedQuery {
+    query: (Arc<Query>, CancellationToken),
+    reason: UndeliveredReason,
+    responder: zenoh_protocol::core::ZenohIdProto,
+}
+
+/// Takes the branches that `undelivered` names out of the pending queries of `face`.
+///
+/// A record names a branch by the request id on this face and by the query that routing gave
+/// to the transport with the request. The branch is taken only when the pending query of
+/// that id is that query: when the branch has ended meanwhile (final, timeout, closed face),
+/// and also when its id is in use again for another query, the record does nothing.
+///
+/// Sends nothing: see [`complete_claimed_queries`].
+pub(crate) fn claim_undelivered_queries(
+    tables_ref: &TablesLock,
+    face: &mut Arc<FaceState>,
+    undelivered: Vec<Undelivered>,
+) -> Vec<ClaimedQuery> {
+    let responder = face.zid;
+    let mut claimed = Vec::new();
+    let queries_lock = zwrite!(tables_ref.queries_lock);
+    for record in undelivered {
+        let Some(branch) = record.branch else {
+            continue;
+        };
+        let pending = &mut get_mut_unchecked(face).pending_queries;
+        let is_this_query = pending.get(&record.rid).is_some_and(|(query, _)| {
+            std::ptr::eq(
+                Arc::as_ptr(query) as *const (),
+                branch.as_ptr() as *const (),
+            )
+        });
+        if is_this_query {
+            if let Some(query) = pending.remove(&record.rid) {
+                claimed.push(ClaimedQuery {
+                    query,
+                    reason: record.reason,
+                    responder,
+                });
+            }
+        }
+    }
+    drop(queries_lock);
+    claimed
+}
+
+/// Ends the claimed branches: an error reply that says why, then what ends any branch.
+pub(crate) fn complete_claimed_queries(claimed: Vec<ClaimedQuery>) {
+    for ClaimedQuery {
+        query,
+        reason,
+        responder,
+    } in claimed
+    {
+        tracing::debug!(
+            "{}:{} Query not sent by the transport: {}",
+            query.0.src_face,
+            query.0.src_qid,
+            reason.text()
+        );
+        query.0.src_face.primitives.send_response(&mut Response {
+            rid: query.0.src_qid,
+            // The form of the error reply of a queryable: with the key expression of the
+            // query. A session that has a namespace drops a reply whose key is not inside
+            // it, and the access control denies a reply without a key; this one passes where
+            // the replies of the query do.
+            wire_expr: match query.0.src_key.as_deref() {
+                Some(key) => WireExpr::empty().with_suffix(key).to_owned(),
+                None => WireExpr::empty(),
+            },
+            payload: ResponseBody::Err(zenoh::Err {
+                encoding: Encoding::default(),
+                ext_sinfo: None,
+                #[cfg(feature = "shared-memory")]
+                ext_shm: None,
+                ext_unknown: vec![],
+                payload: ZBuf::from(reason.text().as_bytes().to_vec()),
+            }),
+            ext_qos: query.0.src_qos,
+            ext_tstamp: None,
+            ext_respid: Some(response::ext::ResponderIdType {
+                zid: responder,
+                eid: 0,
+            }),
+            ext_ts_stack: None,
+        });
+        finalize_pending_query(query);
     }
 }
 

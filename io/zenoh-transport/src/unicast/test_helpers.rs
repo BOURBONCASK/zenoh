@@ -13,7 +13,10 @@
 //
 use std::{
     fmt::{self, DebugStruct},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -23,7 +26,7 @@ use zenoh_core::zcondfeat;
 use zenoh_link::Link;
 use zenoh_protocol::{
     core::{Bound, RegionName, WhatAmI, ZenohIdProto},
-    network::{NetworkBody, NetworkBodyMut, NetworkMessage, NetworkMessageMut},
+    network::{NetworkBody, NetworkBodyMut, NetworkMessage, NetworkMessageMut, RequestId},
     transport::TransportSn,
 };
 use zenoh_result::ZResult;
@@ -33,7 +36,8 @@ use crate::{
         authentication::TransportAuthId,
         link::LinkUnicastWithOpenAck,
         transport_unicast_inner::{AddLinkResult, TransportStatus, TransportUnicastTrait},
-        TransportConfigUnicast, TransportManagerBuilderUnicast, TransportUnicast,
+        RequestLifetime, TransportConfigUnicast, TransportManagerBuilderUnicast, TransportUnicast,
+        Undelivered,
     },
     TransportManager, TransportPeerEventHandler,
 };
@@ -48,6 +52,28 @@ pub struct MockTransportUnicastInner {
     zid: ZenohIdProto,
     whatami: WhatAmI,
     on_schedule: Arc<dyn Fn(NetworkMessage) + Send + Sync>,
+    request_lifetimes: Mutex<Vec<(RequestId, RequestLifetime)>>,
+    unstarted: Mutex<Vec<Undelivered>>,
+    holds_messages: AtomicBool,
+}
+
+impl MockTransportUnicastInner {
+    /// The transport says that it owns its messages, as one whose link a hand-over rule
+    /// selects. To be called before the transport is given to its handler.
+    pub fn hold_messages(&self) {
+        self.holds_messages.store(true, Ordering::Release);
+    }
+
+    /// The queries that the transport says it took and did not start, when its queries are
+    /// stopped.
+    pub fn hold_unstarted(&self, unstarted: Vec<Undelivered>) {
+        *self.unstarted.lock().unwrap() = unstarted;
+    }
+
+    /// The queries scheduled with the end of their routing branch, in order.
+    pub fn request_lifetimes(&self) -> Vec<(RequestId, RequestLifetime)> {
+        self.request_lifetimes.lock().unwrap().clone()
+    }
 }
 
 impl fmt::Debug for MockTransportUnicastInner {
@@ -140,6 +166,28 @@ impl TransportUnicastTrait for MockTransportUnicastInner {
         Ok(true)
     }
 
+    fn schedule_request(
+        &self,
+        msg: NetworkMessageMut,
+        lifetime: &RequestLifetime,
+    ) -> ZResult<bool> {
+        if let NetworkBodyMut::Request(request) = &msg.body {
+            self.request_lifetimes
+                .lock()
+                .unwrap()
+                .push((request.id, lifetime.clone()));
+        }
+        self.schedule(msg)
+    }
+
+    fn stop_requests(&self) -> Vec<Undelivered> {
+        std::mem::take(&mut *self.unstarted.lock().unwrap())
+    }
+
+    fn holds_messages(&self) -> bool {
+        self.holds_messages.load(Ordering::Acquire)
+    }
+
     async fn close(&self, _reason: u8) -> ZResult<()> {
         Ok(())
     }
@@ -174,6 +222,9 @@ pub fn mock_transport_unicast(
         zid,
         whatami,
         on_schedule,
+        request_lifetimes: Mutex::new(Vec::new()),
+        unstarted: Mutex::new(Vec::new()),
+        holds_messages: AtomicBool::new(false),
     });
     let erased: Arc<dyn TransportUnicastTrait> = inner.clone();
     let transport = TransportUnicast::from(&erased);

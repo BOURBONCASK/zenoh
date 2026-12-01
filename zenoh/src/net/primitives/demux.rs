@@ -23,11 +23,17 @@ use zenoh_protocol::{
     },
 };
 use zenoh_result::ZResult;
-use zenoh_transport::{unicast::TransportUnicast, TransportPeerEventHandler};
+use zenoh_transport::{
+    unicast::{TransportUnicast, Undelivered},
+    TransportPeerEventHandler,
+};
 
 use super::Primitives;
 use crate::net::routing::{
-    dispatcher::face::Face,
+    dispatcher::{
+        face::Face,
+        queries::{claim_undelivered_queries, complete_claimed_queries},
+    },
     gateway::{InterceptorCacheValueType, Resource},
     hat::{DispatcherContext, HatTrait},
     interceptor::{has_interceptor, InterceptorContext, InterceptorTrait, InterceptorsChain},
@@ -229,7 +235,28 @@ impl TransportPeerEventHandler for DeMux {
     fn del_link(&self, _link: Link) {}
 
     fn closed(&self) {
+        // Closing the face ends its pending queries with a plain final. The queries that the
+        // transport of the face took and did not start end with their error reply instead:
+        // from here on the transport starts none, those that it had not started are taken
+        // out of the pending queries, and only then is the face closed. The order holds for
+        // whoever closes the face, also while its transport is still running.
+        if let Some(Ok(unstarted)) = self.transport.as_ref().map(|t| t.stop_requests()) {
+            if !unstarted.is_empty() {
+                self.handle_undelivered(unstarted);
+            }
+        }
         self.face.send_close();
+    }
+
+    fn handle_undelivered(&self, undelivered: Vec<Undelivered>) {
+        // The branches are taken here, so that neither a timeout nor the close of the face
+        // ends them a second time. What is sent for them may wait for the transport of the
+        // face that asked: it is sent from a task of its own.
+        let claimed =
+            claim_undelivered_queries(&self.face.tables, &mut self.face.state.clone(), undelivered);
+        if !claimed.is_empty() {
+            zenoh_runtime::ZRuntime::Net.spawn(async move { complete_claimed_queries(claimed) });
+        }
     }
 
     fn as_any(&self) -> &dyn Any {
