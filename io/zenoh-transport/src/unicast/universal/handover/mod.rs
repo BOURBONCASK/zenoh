@@ -160,6 +160,10 @@ pub(crate) struct HandoverConf {
     pub(crate) wait_before_close: Duration,
     /// The lifetime of a query that comes without one.
     pub(crate) default_query_timeout: Duration,
+    /// `batching.time_limit` of the transmission queue, when batching is enabled: how long a
+    /// batch that is not full may wait for more messages while batches follow each other
+    /// closely.
+    pub(crate) batching: Option<Duration>,
 }
 
 /// The budget shared by all selected links of the process.
@@ -479,11 +483,39 @@ pub(super) struct Entry {
     pub(super) charge: Charge,
 }
 
+/// The batch that the task lets fill until an instant that it has set its timer to: the queue
+/// of its priority, and how many more entries and encoded bytes leave it short of a step's
+/// worth and of a full batch.
+#[derive(Clone, Copy)]
+pub(super) struct Fill {
+    pub(super) queue: usize,
+    pub(super) entries: usize,
+    pub(super) bytes: usize,
+}
+
 pub(super) enum Item {
     Entry(Box<Entry>),
     /// A reply of this query was refused at admission: its key expression, when it was
     /// written in full, and the queue of its priority.
     ReplyLost(RequestId, Option<Box<str>>, usize),
+}
+
+impl Item {
+    /// The queue that the message goes to.
+    fn lane(&self) -> usize {
+        match self {
+            Item::Entry(entry) => entry.lane,
+            Item::ReplyLost(_, _, lane) => *lane,
+        }
+    }
+
+    /// The encoded bytes that the message brings to a batch.
+    fn len(&self) -> usize {
+        match self {
+            Item::Entry(entry) => entry.bytes.len(),
+            Item::ReplyLost(..) => 0,
+        }
+    }
 }
 
 /// What the record of a refused reply holds of the reserve until the task has seen it. It
@@ -517,6 +549,13 @@ const CLOSED: u8 = 2;
 
 struct Intake {
     items: LinkedList<Item>,
+    /// The encoded bytes of `items`.
+    bytes: usize,
+    /// The batch that the task lets fill, if it lets one: a message for its queue or one of
+    /// a lower priority that is handed over meanwhile does not wake the task, unless what was
+    /// handed over fills the batch or makes a step's worth; a message of a higher priority
+    /// does.
+    fill: Option<Fill>,
     state: u8,
 }
 
@@ -601,6 +640,8 @@ impl Sender {
             pool,
             intake: Mutex::new(Intake {
                 items: LinkedList::new(),
+                bytes: 0,
+                fill: None,
                 state: OPEN,
             }),
             state: AtomicU8::new(OPEN),
@@ -825,14 +866,31 @@ impl Sender {
     /// The second half of [`Sender::admit`]: hands over, unless the transport was sealed or
     /// closed meanwhile; then the reservation is given back here.
     pub(crate) fn commit(&self, mut prepared: Prepared<'_>) -> Result<(), Refusal> {
-        {
+        // The highest priority among what is handed over.
+        let first = prepared.item.iter().map(Item::lane).min();
+        let bytes: usize = prepared.item.iter().map(Item::len).sum();
+        let wake = {
             let mut intake = self.intake.lock().unwrap();
             if intake.state == OPEN {
                 intake.items.append(&mut prepared.item);
+                intake.bytes += bytes;
             }
-        }
+            // A task that lets a batch fill wakes by its timer; here when what was handed
+            // over fills that batch or makes a step's worth, or for a message that does not
+            // wait with that batch.
+            match intake.fill {
+                None => true,
+                Some(fill) => {
+                    intake.items.len() >= fill.entries
+                        || intake.bytes >= fill.bytes
+                        || first.is_some_and(|queue| queue < fill.queue)
+                }
+            }
+        };
         if prepared.item.is_empty() {
-            self.wake.notify_one();
+            if wake {
+                self.wake.notify_one();
+            }
             return Ok(());
         }
         // Not handed over: what it holds is given back as it is dropped.
@@ -978,9 +1036,16 @@ impl Sender {
 
     // -- used by the task ----------------------------------------------------------------
 
+    /// Says which batch the task lets fill, if any (see [`Sender::commit`]).
+    pub(super) fn set_filling(&self, fill: Option<Fill>) {
+        self.intake.lock().unwrap().fill = fill;
+    }
+
     /// Takes what was handed over since the last call.
     pub(super) fn take_intake(&self) -> LinkedList<Item> {
-        std::mem::take(&mut self.intake.lock().unwrap().items)
+        let mut intake = self.intake.lock().unwrap();
+        intake.bytes = 0;
+        std::mem::take(&mut intake.items)
     }
 
     /// Nothing is admitted any more. Returns what was handed over and not yet taken.

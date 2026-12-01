@@ -68,6 +68,7 @@ fn conf() -> HandoverConf {
         control_max_age: Duration::from_millis(CONTROL_MAX_AGE_MS),
         wait_before_close: Duration::from_millis(CLOSE_MS),
         default_query_timeout: Duration::from_secs(10),
+        batching: None,
     }
 }
 
@@ -2587,4 +2588,328 @@ fn a_commit_after_the_fence_is_refused_and_refunded() {
         assert_eq!(rig.sender.usage(), Usage::default());
     }
     assert!(rig.sender.stop_requests().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Batching (`batching.time_limit` of the transmission queue): a stream of small messages is
+// written in a few batches; messages that come one by one are written as they come.
+
+const FILL_MS: u64 = 10;
+
+fn batching() -> HandoverConf {
+    HandoverConf {
+        data_bytes: 256 * 1024,
+        batching: Some(Duration::from_millis(FILL_MS)),
+        ..conf()
+    }
+}
+
+/// Whether the task of the sender has been woken since the last call.
+fn woken(sender: &Sender) -> bool {
+    use futures::FutureExt;
+    sender.wake.notified().now_or_never().is_some()
+}
+
+// One small message every millisecond, a step after each, the link free all the time. The
+// first four are written as they come. From then on a batch that is not full waits while
+// four batches were begun within the time limit: the messages of six milliseconds go in one
+// batch, at the moment the oldest of the four batches is a time limit old, and none waits
+// longer than that. Everything arrives, in order.
+#[test]
+fn a_stream_of_small_messages_is_written_in_few_batches() {
+    let mut rig = Rig::new(batching());
+    let mut written = Vec::new();
+    for ms in 0..31 {
+        if ms < 30 {
+            rig.admit(&put(DATA, 10 + ms as usize), ms).unwrap();
+        }
+        let before = rig.seen().len();
+        let batches = rig.pump(ms);
+        let messages = rig.seen().len() - before;
+        assert_eq!(batches, (messages > 0) as usize, "at {ms} ms");
+        written.push(messages);
+    }
+    assert_eq!(
+        written,
+        [
+            1, 1, 1, 1, 0, 0, 0, 0, 0, 0, // four as they come, then the batch fills
+            7, 1, 1, 1, 0, 0, 0, 0, 0, 0, // written when the first batch is 10 ms old
+            7, 1, 1, 1, 0, 0, 0, 0, 0, 0, //
+            6
+        ],
+        "messages written by the step of each millisecond"
+    );
+    assert_eq!(
+        rig.seen(),
+        (0..30)
+            .map(|i| Seen::Put(DATA, 10 + i, 0))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(rig.used(), 0);
+}
+
+// The step that lets a batch fill asks to be called again when the wait is over, or sooner
+// for what the sender watches anyway.
+#[test]
+fn a_batch_that_fills_has_its_timer() {
+    let mut rig = Rig::new(batching());
+    for ms in 0..4 {
+        rig.admit(&put(DATA, 10), ms).unwrap();
+        assert_eq!(rig.pump(ms), 1);
+    }
+    rig.admit(&put(DATA, 10), 4).unwrap();
+    let task = rig.task.as_mut().unwrap();
+    assert!(
+        matches!(task.step(rig.t0 + Duration::from_millis(4)), Step::Idle(Some(at)) if at == rig.t0 + Duration::from_millis(FILL_MS)),
+        "the step does not wait until the oldest of the four batches is a time limit old"
+    );
+    // A query whose routing branch ends before that is given up at its own time.
+    rig.admit_until(&query(7, None), 5, 6).unwrap();
+    let task = rig.task.as_mut().unwrap();
+    assert!(
+        matches!(task.step(rig.t0 + Duration::from_millis(5)), Step::Idle(Some(at)) if at == rig.t0 + Duration::from_millis(6)),
+        "the wait for a batch to fill hides the end of a query"
+    );
+}
+
+// Fewer than four batches within the time limit: every message is written by the step that
+// follows its admission, however long that goes on.
+#[test]
+fn messages_that_come_one_by_one_are_written_as_they_come() {
+    let mut rig = Rig::new(batching());
+    for i in 0..40 {
+        let ms = 4 * i;
+        rig.admit(&put(DATA, 10 + i as usize), ms).unwrap();
+        assert_eq!(rig.pump(ms), 1, "the message admitted at {ms} ms waited");
+    }
+    assert_eq!(rig.seen().len(), 40);
+    // Without batching nothing waits, whatever the pace.
+    let mut rig = Rig::new(HandoverConf {
+        batching: None,
+        ..batching()
+    });
+    for ms in 0..40 {
+        rig.admit(&put(DATA, 10), ms).unwrap();
+        assert_eq!(rig.pump(ms), 1, "the message admitted at {ms} ms waited");
+    }
+}
+
+// What would fill a batch, or a step, does not wait; nor does anything once the sender is
+// sealed.
+#[test]
+fn a_full_batch_does_not_wait() {
+    let begin = |rig: &mut Rig| {
+        for ms in 0..4 {
+            rig.admit(&put(DATA, 10), ms).unwrap();
+            assert_eq!(rig.pump(ms), 1);
+        }
+        rig.admit(&put(DATA, 10), 4).unwrap();
+        assert_eq!(rig.pump(4), 0, "the fifth batch did not wait");
+    };
+    // As many messages as a step takes.
+    let mut rig = Rig::new(batching());
+    begin(&mut rig);
+    for _ in 0..task::QUANTUM - 1 {
+        // Small enough to be far from a batch of bytes together.
+        rig.admit(&put(DATA, 1), 4).unwrap();
+    }
+    assert!(rig.pump(4) >= 1, "a step's worth of messages waited");
+    assert_eq!(rig.seen().len(), 4 + task::QUANTUM);
+    // As many bytes as a batch takes.
+    let mut rig = Rig::new(batching());
+    begin(&mut rig);
+    rig.admit(&put(DATA, MTU as usize - 100), 4).unwrap();
+    rig.admit(&put(DATA, 200), 4).unwrap();
+    assert_eq!(rig.pump(4), 1, "more than a batch of bytes waited");
+    // What did not fit the batch is less than a batch again, and waits in its turn.
+    assert_eq!(rig.seen().len(), 6);
+    assert_eq!(rig.pump(FILL_MS), 0);
+    assert_eq!(rig.pump(FILL_MS + 1), 1);
+    assert_eq!(rig.seen().len(), 7);
+    // A message longer than a batch, and the small one behind it: the fragments do not wait
+    // for the batch of the small one to fill.
+    let mut rig = Rig::new(batching());
+    begin(&mut rig);
+    rig.admit(&put(DATA, 3 * MTU as usize), 4).unwrap();
+    rig.admit(&put(DATA, 20), 4).unwrap();
+    assert!(rig.pump(4) >= 4, "a fragmented message waited");
+    assert_eq!(rig.seen().len(), 6);
+    assert_eq!(rig.seen()[5], Seen::Put(DATA, 3 * MTU as usize, 0));
+    // Sealed: what is queued is flushed.
+    let mut rig = Rig::new(batching());
+    begin(&mut rig);
+    rig.sender.seal();
+    assert_eq!(rig.pump(4), 1, "a sealed sender let a batch fill");
+    assert!(rig.flushed);
+    assert_eq!(rig.seen().len(), 5);
+}
+
+// The wait is a matter of one priority. A message of a higher priority that comes alone, a
+// declaration among them, is written as it comes, and takes with it what waited below it; a
+// query of the priority of the stream waits with the stream.
+#[test]
+fn a_message_does_not_wait_for_the_batches_of_a_lower_priority() {
+    let begin = |rig: &mut Rig| {
+        for ms in 0..4 {
+            rig.admit(&put(DATA, 10), ms).unwrap();
+            assert_eq!(rig.pump(ms), 1);
+        }
+        rig.admit(&put(DATA, 10), 4).unwrap();
+        assert_eq!(rig.pump(4), 0, "the fifth batch did not wait");
+    };
+    let mut rig = Rig::new(batching());
+    begin(&mut rig);
+    let _ = woken(&rig.sender);
+    rig.admit(&put(Priority::Background, 10), 5).unwrap();
+    assert!(
+        !woken(&rig.sender),
+        "a message of a lower priority woke a task that waits for its timer"
+    );
+    rig.admit(&put(Priority::InteractiveHigh, 20), 5).unwrap();
+    assert!(
+        woken(&rig.sender),
+        "a message of a higher priority did not wake the task that lets a lower one fill"
+    );
+    assert_eq!(rig.pump(5), 1, "a message waited for a lower priority");
+    assert_eq!(
+        rig.seen()[4..],
+        [
+            Seen::Put(Priority::InteractiveHigh, 20, 0),
+            Seen::Put(DATA, 10, 0),
+            Seen::Put(Priority::Background, 10, 0)
+        ]
+    );
+    // The stream below goes on waiting as before, by its own batches.
+    rig.admit(&put(DATA, 10), 6).unwrap();
+    assert_eq!(rig.pump(6), 0);
+    assert_eq!(rig.pump(FILL_MS), 1);
+    // A declaration.
+    let mut rig = Rig::new(batching());
+    begin(&mut rig);
+    let _ = woken(&rig.sender);
+    rig.admit(&declare_key(3), 5).unwrap();
+    assert!(
+        woken(&rig.sender),
+        "a declaration did not wake the task that lets a batch fill"
+    );
+    assert_eq!(rig.pump(5), 1, "a declaration waited for a lower priority");
+    assert_eq!(rig.seen().len(), 6);
+    // A query of the priority of the stream.
+    let mut rig = Rig::new(batching());
+    begin(&mut rig);
+    rig.admit(&query(9, None), 5).unwrap();
+    assert_eq!(rig.pump(5), 0);
+    assert_eq!(rig.pump(FILL_MS), 1);
+    assert_eq!(rig.seen().len(), 6);
+    // Four messages of a higher priority that follow each other closely wait for their own.
+    let mut rig = Rig::new(batching());
+    for ms in 0..4 {
+        rig.admit(&put(Priority::RealTime, 10), ms).unwrap();
+        assert_eq!(rig.pump(ms), 1);
+    }
+    rig.admit(&put(Priority::RealTime, 10), 4).unwrap();
+    assert_eq!(rig.pump(4), 0);
+    assert_eq!(rig.pump(FILL_MS), 1);
+}
+
+// While the task lets a batch fill it has set its timer: a message that is handed over does
+// not wake it, a step's worth of them does, and so does every message again once the task
+// has stepped.
+#[test]
+fn a_message_does_not_wake_a_sender_that_lets_a_batch_fill() {
+    let mut rig = Rig::new(batching());
+    for ms in 0..5 {
+        rig.admit(&put(DATA, 10), ms).unwrap();
+        assert!(
+            woken(&rig.sender),
+            "the message at {ms} ms did not wake the task"
+        );
+        assert_eq!(rig.pump(ms), (ms < 4) as usize);
+    }
+    // One message is queued: 62 more leave the batch short of a step's worth, the next
+    // makes it.
+    for i in 1..task::QUANTUM - 1 {
+        rig.admit(&put(DATA, 1), 5).unwrap();
+        assert!(
+            !woken(&rig.sender),
+            "message {i} woke a task that waits for its timer"
+        );
+    }
+    rig.admit(&put(DATA, 1), 5).unwrap();
+    assert!(
+        woken(&rig.sender),
+        "a step's worth of messages did not wake the task"
+    );
+    // A step's worth is written at once; one message more waits in its turn, and is
+    // written when the task steps after its time.
+    rig.admit(&put(DATA, 1), 5).unwrap();
+    let _ = woken(&rig.sender);
+    assert_eq!(rig.pump(5), 1);
+    assert!(!woken(&rig.sender));
+    assert_eq!(rig.seen().len(), 4 + task::QUANTUM);
+    assert_eq!(rig.pump(30), 1);
+    rig.admit(&put(DATA, 10), 30).unwrap();
+    assert!(
+        woken(&rig.sender),
+        "a message did not wake a task that had stepped"
+    );
+    // Sealing and closing wake it whatever it waits for.
+    let mut rig = Rig::new(batching());
+    for ms in 0..5 {
+        rig.admit(&put(DATA, 10), ms).unwrap();
+        rig.pump(ms);
+    }
+    let _ = woken(&rig.sender);
+    rig.sender.seal();
+    assert!(woken(&rig.sender), "the seal did not wake the task");
+    // What the task took before it began to wait does not count as handed over since.
+    let mut rig = Rig::new(batching());
+    for i in 0..40 {
+        rig.admit(&put(DATA, 100), 20 * i).unwrap();
+        assert_eq!(rig.pump(20 * i), 1);
+    }
+    for ms in 800..805 {
+        rig.admit(&put(DATA, 10), ms).unwrap();
+        assert_eq!(rig.pump(ms), (ms < 804) as usize);
+    }
+    let _ = woken(&rig.sender);
+    rig.admit(&put(DATA, 10), 805).unwrap();
+    assert!(
+        !woken(&rig.sender),
+        "a message woke a task that waits, for what was handed over before the wait"
+    );
+}
+
+// What is handed over while the task lets a batch fill wakes it as soon as it fills the batch:
+// a full batch is written at once, not at the timer, however few messages make it.
+#[test]
+fn messages_that_fill_the_batch_wake_a_sender_that_lets_it_fill() {
+    let mut rig = Rig::new(batching());
+    for ms in 0..5 {
+        rig.admit(&put(DATA, 10), ms).unwrap();
+        assert_eq!(rig.pump(ms), (ms < 4) as usize);
+    }
+    let _ = woken(&rig.sender);
+    // Three quarters of a batch with the small message that waits: not full.
+    let quarter = MTU as usize / 4;
+    for i in 1..=3 {
+        rig.admit(&put(DATA, quarter), 5).unwrap();
+        assert!(
+            !woken(&rig.sender),
+            "message {i} woke a task whose batch is not full"
+        );
+    }
+    rig.admit(&put(DATA, quarter), 5).unwrap();
+    assert!(
+        woken(&rig.sender),
+        "a batch of bytes did not wake the task that lets a batch fill"
+    );
+    // The batch goes at once with what fits it; the rest follows as the link takes it.
+    assert!(rig.pump(5) >= 1, "a full batch waited for the timer");
+    rig.pump(30);
+    let seen = rig.seen();
+    assert_eq!(seen.len(), 9);
+    assert!(seen[5..]
+        .iter()
+        .all(|seen| *seen == Seen::Put(DATA, quarter, 0)));
 }

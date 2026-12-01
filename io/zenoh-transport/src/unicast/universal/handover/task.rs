@@ -39,8 +39,8 @@ use zenoh_protocol::{
 };
 
 use super::{
-    encoded_len, loss_charge, Charge, Class, CloseReason, Entry, Item, PoolKind, Sender, Start,
-    UndeliveredReason, ENTRY_CHARGE, HEAD_ROOM, LOSS_CAPACITY, LOSS_CHARGE, REPLIES_DROPPED,
+    encoded_len, loss_charge, Charge, Class, CloseReason, Entry, Fill, Item, PoolKind, Sender,
+    Start, UndeliveredReason, ENTRY_CHARGE, HEAD_ROOM, LOSS_CAPACITY, LOSS_CHARGE, REPLIES_DROPPED,
 };
 use crate::common::{
     batch::{Encode, WBatch},
@@ -50,6 +50,31 @@ use crate::common::{
 /// What one step does at most: entries sorted into the queues, entries examined for their
 /// age, entries taken for a batch, and entries discarded when the sender ends.
 pub(crate) const QUANTUM: usize = 64;
+
+/// The batches that may be begun for one priority within one `batching.time_limit` before a
+/// batch that is not full waits to be filled: messages that come one by one, however closely,
+/// are written as they come; a stream of small messages is written in a few batches.
+pub(crate) const FILL_AFTER: usize = 4;
+
+/// When the last [`FILL_AFTER`] batches that began with a message of one priority were begun.
+#[derive(Default)]
+struct Begun {
+    at: [Option<Instant>; FILL_AFTER],
+    /// The place of the next one, which is the place of the oldest.
+    next: usize,
+}
+
+impl Begun {
+    fn push(&mut self, now: Instant) {
+        self.at[self.next] = Some(now);
+        self.next = (self.next + 1) % FILL_AFTER;
+    }
+
+    /// The oldest of them, once there are [`FILL_AFTER`].
+    fn oldest(&self) -> Option<Instant> {
+        self.at[self.next]
+    }
+}
 
 /// What the task of the sender does next.
 pub(crate) enum Step {
@@ -107,6 +132,7 @@ struct Lane {
     /// The entries at the front that have been examined for their age, and stay: control
     /// messages, finals and the error replies that stand for dropped replies.
     swept: usize,
+    begun: Begun,
 }
 
 pub(crate) struct SenderTask {
@@ -135,6 +161,8 @@ pub(crate) struct SenderTask {
     lost: HashSet<RequestId>,
     /// `None` while the link writes it.
     batch: Option<WBatch>,
+    /// The sender was told that the task lets a batch fill.
+    filling: bool,
     /// The entries whose last byte is in the batch being written.
     // An entry is boxed once, when it is admitted, and moves between the queues as a pointer.
     #[allow(clippy::vec_box)]
@@ -166,6 +194,7 @@ impl SenderTask {
             taken: 0,
             lost: HashSet::new(),
             batch: Some(batch),
+            filling: false,
             flight: Vec::new(),
             clock: None,
             unparked: false,
@@ -184,6 +213,10 @@ impl SenderTask {
         }
         if let Some(reason) = self.sender.close_requested() {
             return self.close(reason);
+        }
+        if self.filling {
+            self.filling = false;
+            self.sender.set_filling(None);
         }
         if self.unclassified.is_empty() {
             self.unclassified = self.sender.take_intake();
@@ -214,6 +247,16 @@ impl SenderTask {
         {
             return self.close(CloseReason::NoProgress);
         }
+        if let Some((until, fill)) = self.fill_until(now) {
+            // What is handed over from here on for this queue and those below it waits for
+            // the timer with what is queued, until it fills the batch.
+            self.filling = true;
+            self.sender.set_filling(Some(fill));
+            let deadline = self
+                .deadline()
+                .map_or(until, |deadline| deadline.min(until));
+            return Step::Idle(Some(deadline));
+        }
         let Some(mut batch) = self.batch.take() else {
             // The link is writing. What was handed over is sorted meanwhile, so that its
             // ages are watched.
@@ -224,6 +267,11 @@ impl SenderTask {
         };
         batch.clear();
         self.unparked = false;
+        // The priority that the batch begins with.
+        let first = self
+            .lanes
+            .iter()
+            .position(|lane| lane.emitting.is_some() || !lane.queue.is_empty());
         let more = match self.build(&mut batch, now) {
             Ok(more) => more,
             Err(reason) => {
@@ -232,6 +280,9 @@ impl SenderTask {
             }
         };
         if !batch.is_empty() {
+            if let Some(first) = first {
+                self.lanes[first].begun.push(now);
+            }
             return Step::Write(batch);
         }
         self.batch = Some(batch);
@@ -253,6 +304,51 @@ impl SenderTask {
             }
         }
         Step::Idle(self.deadline())
+    }
+
+    /// The instant until which the batch that this step would begin waits for more messages:
+    /// when batching is enabled, the link is free, [`FILL_AFTER`] batches that began with the
+    /// priority this one would begin with were begun within the last `batching.time_limit`,
+    /// and what is queued is less than one batch and less than a step takes. The oldest of
+    /// those batches was begun one time limit before that instant: no message waits longer,
+    /// and none waits for the messages of a lower priority. Nothing waits once the sender is
+    /// sealed, or while a message is being written in fragments. With the instant, the queue
+    /// of that priority and what the batch still has room for.
+    fn fill_until(&self, now: Instant) -> Option<(Instant, Fill)> {
+        let limit = self.sender.conf.batching?;
+        if self.batch.is_none() || !self.unclassified.is_empty() || self.sender.is_sealed() {
+            return None;
+        }
+        let (mut until, mut entries, mut bytes) = (None, 0, 0);
+        for (queue, lane) in self.lanes.iter().enumerate() {
+            if lane.emitting.is_some() {
+                return None;
+            }
+            if lane.queue.is_empty() {
+                continue;
+            }
+            if until.is_none() {
+                let oldest = lane.begun.oldest().filter(|oldest| *oldest + limit > now)?;
+                until = Some((oldest + limit, queue));
+            }
+            entries += lane.queue.len();
+            if entries >= QUANTUM {
+                return None;
+            }
+            bytes += lane
+                .queue
+                .iter()
+                .map(|entry| entry.bytes.len() - entry.skip)
+                .sum::<usize>();
+        }
+        let mtu = self.sender.conf.batch.mtu as usize;
+        let (until, queue) = until.filter(|_| bytes < mtu)?;
+        let fill = Fill {
+            queue,
+            entries: QUANTUM - entries,
+            bytes: mtu - bytes,
+        };
+        Some((until, fill))
     }
 
     /// The batch given by the last [`Step::Write`] has been written.

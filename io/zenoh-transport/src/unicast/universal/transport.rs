@@ -277,6 +277,11 @@ impl TransportUnicastUniversal {
             control_max_age: rule.control_max_age,
             wait_before_close: rules.wait_before_close,
             default_query_timeout: rules.default_query_timeout,
+            batching: self
+                .manager
+                .config
+                .batching
+                .then_some(self.manager.config.queue_backoff),
         };
         let Ok((sender, task)) = Sender::activate(conf, rules.pool.clone(), &self.priority_tx)
         else {

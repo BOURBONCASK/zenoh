@@ -351,6 +351,7 @@ mod tests {
             control_max_age: Duration::from_secs(3600),
             wait_before_close: Duration::from_secs(3600),
             default_query_timeout: Duration::from_secs(10),
+            batching: None,
         }
     }
 
@@ -370,6 +371,82 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+    }
+
+    // The task lets a batch fill until the oldest of the last batches is a time limit old,
+    // and writes it then by its own timer: nothing wakes it, whatever is handed over
+    // meanwhile, and everything goes in that one batch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_that_waited_to_be_filled_is_written_by_the_timer() {
+        use crate::unicast::universal::handover::task::FILL_AFTER;
+        const LIMIT: Duration = Duration::from_millis(400);
+        let priorities = (0..Priority::NUM)
+            .map(|_| TransportPriorityTx::make(Bits::from(TransportSn::MAX)).unwrap())
+            .collect::<Vec<_>>();
+        let conf = HandoverConf {
+            batching: Some(LIMIT),
+            ..conf()
+        };
+        let (sender, task) =
+            Sender::activate(conf, ProcessPool::new(1 << 30), &priorities).unwrap();
+        let batches = Arc::new(AtomicUsize::new(0));
+        let link = PiecewiseLink {
+            received: Arc::new(Mutex::new(Vec::new())),
+            pieces: Arc::new(Semaphore::new(1 << 20)),
+            batches: batches.clone(),
+            messages: Arc::new(Mutex::new(Vec::new())),
+            beside: None,
+            beside_stuck: false,
+            stuck: false,
+        };
+        let token = CancellationToken::new();
+        let run = tokio::spawn(run(
+            task,
+            sender.clone(),
+            link,
+            Duration::from_secs(3600),
+            token.clone(),
+        ));
+        let sent = || sender.counters.sent.load(Ordering::SeqCst);
+        let start = Instant::now();
+        for i in 0..FILL_AFTER {
+            sender
+                .admit(put(10).as_ref(), None, Instant::now())
+                .unwrap();
+            until("a message that comes alone is written", || sent() == i + 1).await;
+        }
+        assert_eq!(batches.load(Ordering::SeqCst), FILL_AFTER);
+        for _ in 0..10 {
+            sender
+                .admit(put(10).as_ref(), None, Instant::now())
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let waited = batches.load(Ordering::SeqCst) == FILL_AFTER && sent() == FILL_AFTER;
+        // The first batch was begun after `start`: the wait cannot have been over before.
+        assert!(
+            waited || start.elapsed() >= LIMIT,
+            "{} batches {:?} after the first message",
+            batches.load(Ordering::SeqCst),
+            start.elapsed()
+        );
+        until("the batch that waited is written", || {
+            sent() == FILL_AFTER + 10
+        })
+        .await;
+        assert!(
+            start.elapsed() >= LIMIT,
+            "written after {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            batches.load(Ordering::SeqCst),
+            FILL_AFTER + 1,
+            "the ten messages that followed closely went in more than one batch"
+        );
+        token.cancel();
+        let (_, task) = run.await.unwrap();
+        task.abort();
     }
 
     // C4. A write that the link takes in pieces is never started again, whatever is handed

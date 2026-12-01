@@ -237,6 +237,16 @@ struct Pair {
 /// A listener without rules, and a connector whose link to it, through the proxy, is selected
 /// by `rule`.
 async fn pair(rule: HandoverLinkConf, wait_before_close: Duration) -> Pair {
+    pair_batching(rule, wait_before_close, None).await
+}
+
+/// [`pair`] with `batching` of the connector's transmission queue set: whether it is enabled,
+/// and its time limit.
+async fn pair_batching(
+    rule: HandoverLinkConf,
+    wait_before_close: Duration,
+    batching: Option<(bool, Duration)>,
+) -> Pair {
     zenoh_util::init_log_from_env_or("error");
     let received = Arc::new(Events::default());
     let told = Arc::new(Events::default());
@@ -261,12 +271,18 @@ async fn pair(rule: HandoverLinkConf, wait_before_close: Duration) -> Pair {
         Duration::from_secs(10),
     )
     .unwrap();
-    let connector = TransportManager::builder()
+    let mut connector = TransportManager::builder()
         .whatami(WhatAmI::Router)
         .zid(ZenohIdProto::try_from([2]).unwrap())
         .unicast(unicast())
         .wait_before_close(wait_before_close)
-        .handover(Some(rules.clone()))
+        .handover(Some(rules.clone()));
+    if let Some((enabled, time_limit)) = batching {
+        connector = connector
+            .batching_enabled(enabled)
+            .batching_time_limit(time_limit);
+    }
+    let connector = connector
         .build_test(Arc::new(Handler(told.clone())))
         .unwrap();
     let endpoint: EndPoint = proxy.endpoint().parse().unwrap();
@@ -660,6 +676,43 @@ async fn an_orderly_close_writes_what_was_scheduled() {
 /// links for a transport, through an endpoint with `metadata`. The link is selected by the
 /// rule and must be refused for `reason`, once, and for nothing else; no transport is made,
 /// and nothing of the process pool stays taken.
+// A selected link lets a batch fill as the transmission queue of another link does: for
+// `batching.time_limit`, when `batching` is enabled. Five small messages, each handed over
+// when the one before it has been written: the fifth finds four batches begun within the time
+// limit and is written when the first of them is a time limit old. Without batching it is
+// written as it comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_selected_link_fills_its_batches_for_the_time_limit_of_the_queue() {
+    const LIMIT: Duration = Duration::from_millis(600);
+    async fn five(batching: (bool, Duration)) -> Duration {
+        let pair = pair_batching(rule(), Duration::from_secs(10), Some(batching)).await;
+        let sent = || pair.transport.get_handover_status().unwrap().unwrap().sent;
+        let before = sent();
+        let start = Instant::now();
+        for n in 0..5 {
+            assert!(pair.schedule(put(Priority::DEFAULT, CongestionControl::Block, n, 16)));
+            tokio::time::timeout(TIMEOUT, async {
+                while sent() < before + n as usize + 1 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("message {n} was not written"));
+        }
+        let took = start.elapsed();
+        pair.close().await;
+        took
+    }
+    let took = five((true, LIMIT)).await;
+    assert!(
+        took >= LIMIT,
+        "five messages that followed each other were written within {took:?}: the fifth did \
+         not wait for its batch to fill"
+    );
+    let took = five((false, LIMIT)).await;
+    assert!(took < LIMIT, "without batching five messages took {took:?}");
+}
+
 async fn refused(qos: bool, links: usize, metadata: &str, reason: &str) {
     zenoh_util::init_log_from_env_or("error");
     let events = Arc::new(Events::default());
