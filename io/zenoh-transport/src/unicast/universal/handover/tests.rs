@@ -2913,3 +2913,288 @@ fn messages_that_fill_the_batch_wake_a_sender_that_lets_it_fill() {
         .iter()
         .all(|seen| *seen == Seen::Put(DATA, quarter, 0)));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Batching: what a wait is decided from, and what is then written. The wait is decided from
+// what is queued; a batch counts for what it carries.
+
+/// A query of this priority.
+fn query_at(priority: Priority, rid: RequestId) -> NetworkMessage {
+    let mut msg = query(rid, None);
+    if let NetworkBody::Request(request) = &mut msg.body {
+        request.ext_qos = ext::QoSType::new(priority, CongestionControl::Block, false);
+    }
+    msg
+}
+
+/// Hands over a query of this priority that nobody waits for any more: it is not started.
+fn admit_over(rig: &Rig, priority: Priority, rid: RequestId, ms: u64) {
+    let asked: Arc<dyn Any + Send + Sync> = Arc::new(());
+    let lifetime = RequestLifetime {
+        expiry: rig.at(ms + 1_000),
+        branch: Some(Arc::downgrade(&asked)),
+    };
+    rig.sender
+        .admit(
+            query_at(priority, rid).as_ref(),
+            Some(&lifetime),
+            rig.at(ms),
+        )
+        .unwrap();
+}
+
+/// One message of this priority a millisecond, from 0 ms on, each written as it comes.
+fn one_by_one(rig: &mut Rig, priority: Priority, messages: u64) {
+    for ms in 0..messages {
+        rig.admit(&put(priority, 10), ms).unwrap();
+        assert_eq!(rig.pump(ms), 1);
+    }
+}
+
+// The batches that make a priority wait are those that began with a message of it on the
+// link. Queries of a higher priority that are given up while a batch is built were first in
+// the queues and are not in the batch: batches that carried nothing but a publication of the
+// lowest priority do not make a message of the higher priority wait, and they do make the
+// lowest priority wait.
+#[test]
+fn a_batch_counts_for_the_priority_of_its_first_message() {
+    let (high, low) = (Priority::InteractiveHigh, Priority::Background);
+    let mut rig = Rig::new(batching());
+    rig.admit(&put(low, 10), 0).unwrap();
+    assert!(rig.start_write(0));
+    for round in 0..4_u64 {
+        // While the link writes: one query more than a step gives up for its age, their
+        // branch ending a millisecond later, and a publication of the lowest priority.
+        let (admitted, branch_end) = (2 * round, 2 * round + 1);
+        for i in 0..task::QUANTUM as u64 + 1 {
+            let query = query_at(high, (100 * round + i) as RequestId);
+            rig.admit_until(&query, admitted, branch_end).unwrap();
+        }
+        rig.admit(&put(low, 20 + round as usize), admitted).unwrap();
+        assert!(!rig.start_write(admitted));
+        // The write completes when the branches have ended. The step gives up a step's
+        // worth of the queries for their age; the last one is first in the queues when the
+        // batch is built, and is given up there.
+        rig.complete_write(branch_end);
+        assert!(
+            rig.start_write(branch_end),
+            "round {round}: the publication was not written"
+        );
+    }
+    rig.complete_write(7);
+    assert_eq!(rig.sender.status().expired, 4 * (task::QUANTUM + 1));
+    assert_eq!(
+        rig.seen(),
+        [10, 20, 21, 22, 23].map(|size| Seen::Put(low, size, 0)),
+        "five batches within the time limit, each with one publication of the lowest priority"
+    );
+    // A message of the higher priority comes alone.
+    rig.admit(&put(high, 99), 7).unwrap();
+    assert!(
+        rig.start_write(7),
+        "a message waited for batches that carried a lower priority only"
+    );
+    rig.complete_write(7);
+    // The batches were of the lowest priority: its next message waits for the oldest of
+    // the last four, begun at 1 ms.
+    rig.admit(&put(low, 30), 8).unwrap();
+    assert_eq!(
+        rig.pump(8),
+        0,
+        "the batches did not count for the priority that they carried"
+    );
+    assert_eq!(rig.pump(FILL_MS), 0);
+    assert_eq!(rig.pump(FILL_MS + 1), 1);
+}
+
+// The same for a query that is not started for another reason than its age, and when what
+// follows the discarded query in the batch is a fragment of a long message: three batches of
+// a priority within the time limit, a fourth that carries nothing of that priority although a
+// query of it was first in the queues; a message of that priority that follows is the fourth
+// of its priority, and is written as it comes.
+#[test]
+fn a_batch_does_not_count_for_a_query_that_is_not_started() {
+    let (high, low) = (Priority::InteractiveHigh, Priority::Background);
+    let fourth_is_written_as_it_comes = |rig: &mut Rig, what: &str| {
+        rig.admit(&put(high, 99), 4).unwrap();
+        assert_eq!(
+            rig.pump(4),
+            1,
+            "{what}: a message waited for a batch that carried nothing of its priority"
+        );
+        assert_eq!(rig.seen().last(), Some(&Seen::Put(high, 99, 0)));
+        // The next one is the fifth within the time limit.
+        rig.admit(&put(high, 98), 5).unwrap();
+        assert_eq!(rig.pump(5), 0, "{what}");
+        assert_eq!(rig.pump(FILL_MS), 1, "{what}");
+        assert_eq!(rig.used(), 0, "{what}");
+    };
+
+    // Nobody waits for the query any more.
+    let mut rig = Rig::new(batching());
+    one_by_one(&mut rig, high, 3);
+    admit_over(&rig, high, 7, 3);
+    rig.admit(&put(low, 20), 3).unwrap();
+    assert_eq!(rig.pump(3), 1);
+    assert_eq!(rig.seen().last(), Some(&Seen::Put(low, 20, 0)));
+    assert_eq!(rig.undelivered(), [(7, UndeliveredReason::Expired)]);
+    fourth_is_written_as_it_comes(&mut rig, "a query that is over");
+
+    // The queries were stopped with their face.
+    let mut rig = Rig::new(batching());
+    one_by_one(&mut rig, high, 3);
+    rig.admit_until(&query_at(high, 7), 3, 1_000).unwrap();
+    rig.admit(&put(low, 20), 3).unwrap();
+    assert_eq!(rig.sender.stop_requests().len(), 1);
+    assert_eq!(rig.pump(3), 1);
+    assert_eq!(rig.seen().last(), Some(&Seen::Put(low, 20, 0)));
+    fourth_is_written_as_it_comes(&mut rig, "a query that was stopped");
+
+    // The batch carries a fragment of a message of the lowest priority.
+    let mut rig = Rig::new(batching());
+    one_by_one(&mut rig, high, 3);
+    rig.admit(&put(low, 3 * MTU as usize), 3).unwrap();
+    assert!(rig.start_write(3));
+    rig.complete_write(3);
+    admit_over(&rig, high, 7, 3);
+    assert!(rig.pump(3) >= 3);
+    assert_eq!(
+        rig.seen().last(),
+        Some(&Seen::Put(low, 3 * MTU as usize, 0))
+    );
+    fourth_is_written_as_it_comes(&mut rig, "a fragment behind a query that is over");
+}
+
+// A batch that carries several priorities counts for the first of them, and for no other.
+#[test]
+fn a_batch_of_several_priorities_counts_for_the_first() {
+    let (high, low) = (Priority::InteractiveHigh, Priority::Background);
+    let mut rig = Rig::new(batching());
+    one_by_one(&mut rig, low, 3);
+    rig.admit(&put(low, 20), 3).unwrap();
+    rig.admit(&put(high, 30), 3).unwrap();
+    assert_eq!(rig.pump(3), 1);
+    assert_eq!(
+        rig.seen()[3..],
+        [Seen::Put(high, 30, 0), Seen::Put(low, 20, 0)]
+    );
+    // It was not the fourth batch of the lower priority: the next message of that priority
+    // is written as it comes, and the one after it waits.
+    rig.admit(&put(low, 21), 4).unwrap();
+    assert_eq!(
+        rig.pump(4),
+        1,
+        "a batch counted for a priority that it did not begin with"
+    );
+    rig.admit(&put(low, 22), 5).unwrap();
+    assert_eq!(rig.pump(5), 0);
+    assert_eq!(rig.pump(FILL_MS), 1);
+}
+
+// The fragments of a message longer than a batch are batches of its priority, one each: a
+// message of that priority that follows them closely waits as it does behind a stream; one of
+// another priority does not.
+#[test]
+fn the_fragments_of_a_message_count_as_batches_of_its_priority() {
+    let mut rig = Rig::new(batching());
+    rig.admit(&put(DATA, 4 * MTU as usize), 0).unwrap();
+    assert!(rig.pump(0) >= 4);
+    rig.admit(&put(DATA, 10), 1).unwrap();
+    assert_eq!(
+        rig.pump(1),
+        0,
+        "the batch behind four fragments of its priority did not wait"
+    );
+    rig.admit(&put(Priority::Background, 10), 1).unwrap();
+    assert_eq!(rig.pump(1), 0);
+    rig.admit(&put(Priority::InteractiveHigh, 10), 1).unwrap();
+    assert_eq!(rig.pump(1), 1);
+    assert_eq!(rig.seen().len(), 4);
+    assert_eq!(rig.pump(FILL_MS), 0);
+    assert_eq!(rig.used(), 0);
+}
+
+/// As many milliseconds as batches may be begun within the time limit.
+const FILL_AFTER_MS: u64 = task::FILL_AFTER as u64;
+
+// A step that writes nothing begins no batch: queries that are given up one after the other,
+// with nothing else to write, do not make the message that follows them wait.
+#[test]
+fn a_step_that_writes_nothing_counts_as_no_batch() {
+    let high = Priority::InteractiveHigh;
+    let mut rig = Rig::new(batching());
+    for ms in 0..2 * FILL_AFTER_MS {
+        admit_over(&rig, high, ms as RequestId, ms);
+        assert_eq!(rig.pump(ms), 0);
+    }
+    assert_eq!(rig.undelivered().len(), 2 * FILL_AFTER_MS as usize);
+    rig.admit(&put(high, 10), 2 * FILL_AFTER_MS).unwrap();
+    assert_eq!(rig.pump(2 * FILL_AFTER_MS), 1);
+    assert_eq!(rig.used(), 0);
+}
+
+// A query that has expired does not make a batch wait, although the wait is decided from
+// what is queued and the query is still queued when a step could not give up everything that
+// had expired: that step asks to be called again at once, for the query, and the next one
+// decides without it.
+#[test]
+fn what_has_expired_does_not_make_a_batch_wait() {
+    let (high, low) = (Priority::InteractiveHigh, Priority::Background);
+    let mut rig = Rig::new(batching());
+    one_by_one(&mut rig, high, 4);
+    // While the link writes: one query of the high priority more than a step gives up, and
+    // a publication of the lowest priority.
+    rig.admit(&put(low, 10), 4).unwrap();
+    assert!(rig.start_write(4));
+    for rid in 0..task::QUANTUM as RequestId + 1 {
+        rig.admit_until(&query_at(high, rid), 4, 5).unwrap();
+    }
+    rig.admit(&put(low, 20), 4).unwrap();
+    assert!(!rig.start_write(4));
+    rig.complete_write(5);
+    // One query is left when the wait is decided, and its priority has had four batches
+    // within the time limit.
+    let now = rig.at(5);
+    let task = rig.task.as_mut().unwrap();
+    assert!(
+        matches!(task.step(now), Step::Idle(Some(at)) if at <= now),
+        "the step does not ask to be called at once for a query that has expired"
+    );
+    assert_eq!(rig.pump(5), 1, "a message waited behind an expired query");
+    assert_eq!(rig.seen().last(), Some(&Seen::Put(low, 20, 0)));
+    assert_eq!(rig.sender.status().expired, task::QUANTUM + 1);
+}
+
+// The wait is decided by the highest priority that has something queued, before anything is
+// built. When that is a query that will not be started, what is queued below it waits with it
+// until the batches of the higher priority allow one more: less than the time limit. The
+// batch that is written then carries the lower priority only, and counts for it.
+#[test]
+fn what_is_queued_below_a_query_that_is_not_started_waits_with_it() {
+    let (high, low) = (Priority::InteractiveHigh, Priority::Background);
+    let mut rig = Rig::new(batching());
+    one_by_one(&mut rig, high, 4);
+    admit_over(&rig, high, 7, 4);
+    rig.admit(&put(low, 20), 4).unwrap();
+    let now = rig.at(4);
+    let task = rig.task.as_mut().unwrap();
+    assert!(
+        matches!(task.step(now), Step::Idle(Some(at)) if at == rig.t0 + Duration::from_millis(FILL_MS)),
+        "the wait is not that of the priority of the query"
+    );
+    // The query is given up when the batch is built, not before.
+    assert!(rig.undelivered().is_empty());
+    assert_eq!(rig.pump(FILL_MS - 1), 0);
+    assert_eq!(rig.pump(FILL_MS), 1);
+    assert_eq!(rig.seen().last(), Some(&Seen::Put(low, 20, 0)));
+    assert_eq!(rig.undelivered(), [(7, UndeliveredReason::Expired)]);
+    // That batch was not one of the higher priority: the oldest of its four is a time limit
+    // old, and a message of it is written as it comes.
+    rig.admit(&put(high, 30), FILL_MS).unwrap();
+    assert_eq!(
+        rig.pump(FILL_MS),
+        1,
+        "a batch counted for the priority of a query that was not in it"
+    );
+    assert_eq!(rig.used(), 0);
+}

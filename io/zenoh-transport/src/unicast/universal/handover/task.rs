@@ -56,7 +56,10 @@ pub(crate) const QUANTUM: usize = 64;
 /// are written as they come; a stream of small messages is written in a few batches.
 pub(crate) const FILL_AFTER: usize = 4;
 
-/// When the last [`FILL_AFTER`] batches that began with a message of one priority were begun.
+/// When the last [`FILL_AFTER`] batches that began with a message of one priority were begun:
+/// the batches whose first frame or fragment, as it was given to the link, is of that priority.
+/// A message that was first in the queues and was discarded while the batch was built is not
+/// in the batch, and the batch does not count for its priority.
 #[derive(Default)]
 struct Begun {
     at: [Option<Instant>; FILL_AFTER],
@@ -90,6 +93,15 @@ pub(crate) enum Step {
     Close(CloseReason),
     /// After [`Sender::seal`]: everything handed over before the seal has been written.
     Flushed,
+}
+
+/// What [`SenderTask::build`] made of a batch.
+struct Built {
+    /// The queue of the first frame or fragment that it wrote into the batch: the priority
+    /// that the batch begins with. `None`: the batch is empty.
+    first: Option<usize>,
+    /// It stopped at a step's worth of entries, with more in the queues.
+    more: bool,
 }
 
 /// A message longer than a batch, some fragments of which have been given to the link.
@@ -267,29 +279,26 @@ impl SenderTask {
         };
         batch.clear();
         self.unparked = false;
-        // The priority that the batch begins with.
-        let first = self
-            .lanes
-            .iter()
-            .position(|lane| lane.emitting.is_some() || !lane.queue.is_empty());
-        let more = match self.build(&mut batch, now) {
-            Ok(more) => more,
+        let built = match self.build(&mut batch, now) {
+            Ok(built) => built,
             Err(reason) => {
                 self.batch = Some(batch);
                 return self.close(reason);
             }
         };
-        if !batch.is_empty() {
-            if let Some(first) = first {
-                self.lanes[first].begun.push(now);
-            }
+        debug_assert_eq!(built.first.is_none(), batch.is_empty());
+        if let Some(first) = built.first {
+            // The batch counts for the priority that it begins with on the link. That is not
+            // always the highest priority that had something queued: what was first in the
+            // queues may have been discarded while the batch was built.
+            self.lanes[first].begun.push(now);
             return Step::Write(batch);
         }
         self.batch = Some(batch);
         // What was given up while the batch was built may have been the last use of a key
         // expression id: its undeclaration is in the Control lane now, behind the place where
         // the batch was begun, and is written in the next step, not at the next message.
-        if more || self.unparked || !self.unclassified.is_empty() {
+        if built.more || self.unparked || !self.unclassified.is_empty() {
             return Step::Again;
         }
         if !self.pending() {
@@ -749,16 +758,21 @@ impl SenderTask {
 
     /// Fills the batch: from the highest priority downwards, whole messages as frames while
     /// they fit; a message longer than a batch as fragments, one batch each. Takes at most
-    /// [`QUANTUM`] entries, those that it discards for their age included: `Ok(true)` when it
-    /// stopped there with more in the queues.
-    fn build(&mut self, batch: &mut WBatch, now: Instant) -> Result<bool, CloseReason> {
+    /// [`QUANTUM`] entries, those that it discards for their age included, and says when it
+    /// stopped there with more in the queues. Says which queue the first frame or fragment of
+    /// the batch came from: an entry that it discards is not in the batch.
+    fn build(&mut self, batch: &mut WBatch, now: Instant) -> Result<Built, CloseReason> {
         let mut frame: Option<(usize, Reliability)> = None;
+        let mut first = None;
         let mut budget = QUANTUM;
         'lanes: for l in 0..self.lanes.len() {
             loop {
                 if self.lanes[l].emitting.is_some() {
                     if batch.is_empty() {
                         self.write_fragment(l, batch);
+                        if !batch.is_empty() {
+                            first = Some(l);
+                        }
                     }
                     break 'lanes;
                 }
@@ -766,7 +780,7 @@ impl SenderTask {
                     if self.lanes[l].queue.is_empty() {
                         break;
                     }
-                    return Ok(true);
+                    return Ok(Built { first, more: true });
                 }
                 let Some((mut entry, swept)) = self.pop(l) else {
                     break;
@@ -814,6 +828,7 @@ impl SenderTask {
                 match start {
                     Start::Started => {
                         frame = Some((l, entry.reliability));
+                        first.get_or_insert(l);
                         self.leaves(&entry);
                         self.flight.push(entry);
                         continue;
@@ -843,7 +858,7 @@ impl SenderTask {
                 break 'lanes;
             }
         }
-        Ok(false)
+        Ok(Built { first, more: false })
     }
 
     /// The next entry of a lane, and whether it had been examined for its age.
