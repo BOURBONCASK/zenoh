@@ -154,6 +154,21 @@ impl TransportUnicast {
         Ok(transport.handover_status())
     }
 
+    /// True when this transport owns its messages: a hand-over rule selects its link, and
+    /// what is scheduled may wait in its sender while the link is slow. It is decided when
+    /// the first link of the transport is added, before the transport is announced to its
+    /// handler, and does not change.
+    ///
+    /// A message that waits can outlive what it refers to at the peer. The sender keeps the
+    /// order between the uses of a key expression id that this node declared and the
+    /// undeclaration of that id; it knows nothing of the ids that the peer declared, which
+    /// the peer retires when it likes. Whoever writes messages for such a transport refers to
+    /// its own ids or to full key expressions only.
+    pub fn holds_messages(&self) -> ZResult<bool> {
+        let transport = self.get_inner()?;
+        Ok(transport.holds_messages())
+    }
+
     /// Schedules a query with the end of its routing branch. A transport that owns its
     /// messages does not start the query at or after that instant, and reports it through
     /// [`TransportPeerEventHandler::handle_undelivered`](crate::TransportPeerEventHandler)

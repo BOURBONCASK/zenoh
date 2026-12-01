@@ -82,6 +82,11 @@ impl ClosableCallback {
         self.closed.store(true, Ordering::Relaxed);
         self.callback.get()
     }
+
+    /// The transport has been announced to its handler, closed since or not.
+    pub(crate) fn was_set(&self) -> bool {
+        self.callback.get().is_some()
+    }
 }
 
 /*************************************/
@@ -226,8 +231,12 @@ impl TransportUnicastUniversal {
             }
             return Ok(None);
         };
+        // The sender of a transport exists from its first link on, before the transport is
+        // announced to its handler: the handler writes its messages for a transport that
+        // holds them (`TransportUnicast::holds_messages`) from the start, or never.
         if existing_links > 0
             || self.handover.get().is_some()
+            || self.callback.was_set()
             || zcondfeat!(
                 "transport_multilink",
                 self.config.multilink.is_some(),
@@ -673,6 +682,10 @@ impl TransportUnicastTrait for TransportUnicastUniversal {
 
     fn handover_status(&self) -> Option<HandoverStatus> {
         TransportUnicastUniversal::handover_status(self)
+    }
+
+    fn holds_messages(&self) -> bool {
+        self.handover.get().is_some()
     }
 
     fn add_debug_fields<'a, 'b: 'a, 'c>(

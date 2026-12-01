@@ -13,7 +13,10 @@
 //
 use std::{
     fmt::{self, DebugStruct},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -51,9 +54,16 @@ pub struct MockTransportUnicastInner {
     on_schedule: Arc<dyn Fn(NetworkMessage) + Send + Sync>,
     request_lifetimes: Mutex<Vec<(RequestId, RequestLifetime)>>,
     unstarted: Mutex<Vec<Undelivered>>,
+    holds_messages: AtomicBool,
 }
 
 impl MockTransportUnicastInner {
+    /// The transport says that it owns its messages, as one whose link a hand-over rule
+    /// selects. To be called before the transport is given to its handler.
+    pub fn hold_messages(&self) {
+        self.holds_messages.store(true, Ordering::Release);
+    }
+
     /// The queries that the transport says it took and did not start, when its queries are
     /// stopped.
     pub fn hold_unstarted(&self, unstarted: Vec<Undelivered>) {
@@ -174,6 +184,10 @@ impl TransportUnicastTrait for MockTransportUnicastInner {
         std::mem::take(&mut *self.unstarted.lock().unwrap())
     }
 
+    fn holds_messages(&self) -> bool {
+        self.holds_messages.load(Ordering::Acquire)
+    }
+
     async fn close(&self, _reason: u8) -> ZResult<()> {
         Ok(())
     }
@@ -210,6 +224,7 @@ pub fn mock_transport_unicast(
         on_schedule,
         request_lifetimes: Mutex::new(Vec::new()),
         unstarted: Mutex::new(Vec::new()),
+        holds_messages: AtomicBool::new(false),
     });
     let erased: Arc<dyn TransportUnicastTrait> = inner.clone();
     let transport = TransportUnicast::from(&erased);

@@ -122,6 +122,13 @@ pub(crate) trait TransportUnicastTrait: Send + Sync {
         None
     }
 
+    /// True when a hand-over rule selects the link of the transport: a message that is
+    /// scheduled may wait in the sender of the transport, for as long as its age limit
+    /// allows (see [`TransportUnicast::holds_messages`](crate::unicast::TransportUnicast)).
+    fn holds_messages(&self) -> bool {
+        false
+    }
+
     /*************************************/
     /*            TERMINATION            */
     /*************************************/
