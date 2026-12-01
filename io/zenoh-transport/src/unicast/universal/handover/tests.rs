@@ -992,6 +992,9 @@ mod heap {
     thread_local! {
         static ASKED: Cell<usize> = const { Cell::new(0) };
         static GIVEN_BACK: Cell<usize> = const { Cell::new(0) };
+        /// The most that the thread held since the last [`Mark`] was made, as `ASKED` less
+        /// `GIVEN_BACK` at that moment.
+        static PEAK: Cell<isize> = const { Cell::new(isize::MIN) };
         /// The allocations that the thread gave back.
         static FREES: Cell<usize> = const { Cell::new(0) };
     }
@@ -999,6 +1002,13 @@ mod heap {
     fn count(asked: usize, given_back: usize) {
         let _ = ASKED.try_with(|bytes| bytes.set(bytes.get() + asked));
         let _ = GIVEN_BACK.try_with(|bytes| bytes.set(bytes.get() + given_back));
+        if asked > given_back {
+            let _ = PEAK.try_with(|peak| {
+                let asked = ASKED.try_with(Cell::get).unwrap_or(0) as isize;
+                let given_back = GIVEN_BACK.try_with(Cell::get).unwrap_or(0) as isize;
+                peak.set(peak.get().max(asked - given_back));
+            });
+        }
     }
 
     unsafe impl GlobalAlloc for Counting {
@@ -1043,11 +1053,20 @@ mod heap {
     }
 
     impl Mark {
+        /// The peak of the thread is counted from the last mark that was made.
         pub(super) fn new() -> Self {
-            Self {
+            let mark = Self {
                 asked: ASKED.with(Cell::get),
                 given_back: GIVEN_BACK.with(Cell::get),
-            }
+            };
+            PEAK.with(|peak| peak.set(mark.asked as isize - mark.given_back as isize));
+            mark
+        }
+
+        /// The most that the thread has held more than it did, at any moment since: what it
+        /// asked for and gave back in between is counted while it was held.
+        pub(super) fn peak(&self) -> isize {
+            PEAK.with(Cell::get) - (self.asked as isize - self.given_back as isize)
         }
 
         /// The allocations that the thread has given back so far.
@@ -1105,6 +1124,13 @@ fn the_budgets_count_what_a_sender_holds() {
         (0..300)
             .map(|rid| reply_on(rid, 16, "robot/srv/some/key".into()))
             .chain((0..300).map(fin))
+            .collect(),
+    );
+    // A query like these is the one whose head is the most when it is decoded.
+    holds_what_it_is_charged(
+        "queries with a full stack of timestamps",
+        (0..200)
+            .map(|rid| stacked_query(rid, Some(Duration::from_millis(100)), 255))
             .collect(),
     );
     holds_what_it_is_charged("declarations", (1..=2_000).map(declare_key).collect());
@@ -1311,11 +1337,103 @@ fn what_is_left_in_tables_that_have_emptied_is_held_within_its_charge() {
     );
 }
 
+/// A query that carries `records` timestamps of the nodes that it passed.
+fn stacked_query(rid: RequestId, timeout: Option<Duration>, records: usize) -> NetworkMessage {
+    use zenoh_protocol::network::timestamp_stack::{Interception, TimestampStack};
+
+    let mut msg = query(rid, timeout);
+    if let NetworkBody::Request(request) = &mut msg.body {
+        request.ext_ts_stack = Some(request::ext::TsStackType {
+            ts_stack: TimestampStack {
+                conf_flags: 1,
+                stack: (0..records)
+                    .map(|_| Interception {
+                        flags: 1,
+                        timestamp: vec![],
+                    })
+                    .collect(),
+            },
+        });
+    }
+    msg
+}
+
+// A query that is started later than it came is sent with the time that it has left: the
+// timeout is written into its head. Nothing is asked of the allocator for that. And the most
+// that the thread holds for the query at any moment, from before the query is handed over
+// until its head has been written, is within what the query is charged: what is asked for and
+// given back in between counts while it is held. The worst query for a rewrite that decodes
+// the head is one with a full stack of timestamps: 255 records of two bytes each on the wire
+// are 255 vectors when they are decoded.
+#[test]
+fn a_query_that_is_written_again_asks_nothing_of_the_allocator() {
+    let default = conf().default_query_timeout;
+    for (came_with, left) in [
+        (Some(Duration::from_secs(1)), Duration::from_millis(990)),
+        (None, default - Duration::from_millis(10)),
+    ] {
+        for records in [0, 3, 255] {
+            let rig = Rig::new(HandoverConf {
+                data_bytes: 1 << 20,
+                ..conf()
+            });
+            let at = rig.at(0);
+            // The tables of the sender have their first node: that is not this query's.
+            let first = rig
+                .sender
+                .prepare(query(1, None).as_ref(), None, at)
+                .unwrap();
+            let used = rig.used() as isize;
+
+            let msg = stacked_query(42, came_with, records);
+            let what = format!("a query with {records} timestamps that came with {came_with:?}");
+            let admission = heap::Mark::new();
+            let mut prepared = rig.sender.prepare(msg.as_ref(), None, at).unwrap();
+            let charged = rig.used() as isize - used;
+            let Some(Item::Entry(entry)) = prepared.item.front_mut() else {
+                panic!("a query is an entry");
+            };
+            let asked = admission.asked();
+            task::forward_remaining_lifetime(entry, at + Duration::from_millis(10), default);
+            assert_eq!(
+                admission.asked() - asked,
+                0,
+                "{what}: bytes asked of the allocator to write its timeout"
+            );
+            let peak = admission.peak();
+            assert!(
+                peak <= charged,
+                "{what}: {peak} bytes held at one moment, {charged} charged"
+            );
+
+            // It is the same query, with the time that it has left.
+            let mut expected = msg.clone();
+            if let NetworkBody::Request(request) = &mut expected.body {
+                request.ext_timeout = Some(left);
+            }
+            let mut bytes = Vec::new();
+            Zenoh080::new()
+                .write(&mut (&mut bytes).writer(), expected.as_ref())
+                .unwrap();
+            assert_eq!(&entry.bytes[entry.skip..], bytes, "{what}");
+            drop(prepared);
+            drop(first);
+            assert_eq!(rig.used(), 0);
+        }
+    }
+}
+
 /// Hands `msgs` over to a sender whose link is writing, lets the task sort them, and then
-/// lets everything be sent. At each of these moments, what the thread has asked of the
-/// allocator since the first of them and not given back is compared with what the budgets
-/// count.
+/// lets everything be sent. What the thread has asked of the allocator since the first of
+/// these moments and not given back is compared with what the budgets count: the most that it
+/// held at any moment on the way to each of them, not only what it holds when it is there. What
+/// is asked for and given back between two moments (room to write something again, a table
+/// that is moved) is held while it exists, and counts.
 fn holds_what_it_is_charged(kind: &str, msgs: Vec<NetworkMessage>) {
+    /// What the sender may ask for while it sends, whatever it sends: the list of the entries
+    /// of a batch, a message longer than a batch as it is cut into fragments.
+    const WHILE_SENDING: isize = 2 * 1024;
+
     let mut rig = Rig::new(HandoverConf {
         data_bytes: 16 << 20,
         large_bytes: 16 << 20,
@@ -1332,8 +1450,10 @@ fn holds_what_it_is_charged(kind: &str, msgs: Vec<NetworkMessage>) {
     for msg in &msgs {
         rig.admit(msg, 0).unwrap();
     }
+    // Nothing is given back while messages are handed over: the charge only grows, and the
+    // most that was held is compared with it.
     let charged = (rig.used() - used) as isize;
-    let held = mark.held();
+    let held = mark.peak();
     assert!(
         held <= charged,
         "{kind}, handed over: {held} bytes held, {charged} charged"
@@ -1350,13 +1470,15 @@ fn holds_what_it_is_charged(kind: &str, msgs: Vec<NetworkMessage>) {
     }
     assert_eq!(rig.task.as_ref().unwrap().nodes(), msgs.len() + 1);
     let charged = (rig.used() - used) as isize;
-    let held = mark.held();
+    let held = mark.peak();
     assert!(
         held <= charged + SENDER_FIXED as isize,
         "{kind}, in the queues: {held} bytes held, {charged} charged"
     );
 
-    // Everything is sent. Nothing of it is charged any more, and nothing is kept for it.
+    // Everything is sent. On the way the sender holds less and less: it asks for nothing
+    // that grows with a message, such as room to write the head of a query again.
+    let sending = heap::Mark::new();
     rig.complete_write(1);
     let now = rig.at(1);
     loop {
@@ -1368,6 +1490,12 @@ fn holds_what_it_is_charged(kind: &str, msgs: Vec<NetworkMessage>) {
             _ => panic!("{kind}: the sender closed"),
         }
     }
+    let above = sending.peak();
+    assert!(
+        above <= WHILE_SENDING,
+        "{kind}, while it is sent: {above} bytes held above what was held before"
+    );
+    // Nothing of it is charged any more, and nothing is kept for it.
     assert_eq!(rig.used(), 0, "{kind}");
     assert_eq!(rig.task.as_ref().unwrap().nodes(), 0, "{kind}");
     assert!(rig.undelivered().is_empty(), "{kind}");
@@ -1846,6 +1974,92 @@ fn a_head_written_again_is_what_the_codec_writes() {
             );
             drop(prepared);
             assert_eq!(rig.used(), 0);
+        }
+    }
+}
+
+// C2. The timeout stands at its place among the extensions of a query, whichever of them the
+// query has: it is the first one of a query that has no other (the header then says that an
+// extension follows), the last one, or one between two others. Every set of the other
+// extensions, with a timeout that keeps its length on the wire, one that gets shorter, and one
+// where there was none.
+#[test]
+fn a_timeout_is_written_at_its_place_among_any_extensions() {
+    use zenoh_protocol::network::timestamp_stack::{Interception, TimestampStack};
+
+    let default = conf().default_query_timeout;
+    for set in 0..64_u32 {
+        let has = |bit: u32| set & (1 << bit) != 0;
+        let request = Request {
+            id: set,
+            wire_expr: "q".into(),
+            ext_qos: if has(0) {
+                ext::QoSType::new(DATA, CongestionControl::Block, false)
+            } else {
+                ext::QoSType::DEFAULT
+            },
+            ext_tstamp: has(1).then(request::ext::TimestampType::rand),
+            ext_nodeid: if has(2) {
+                request::ext::NodeIdType { node_id: 7 }
+            } else {
+                request::ext::NodeIdType::DEFAULT
+            },
+            ext_target: if has(3) {
+                request::ext::QueryTarget::All
+            } else {
+                Default::default()
+            },
+            ext_budget: has(4).then(|| 3.try_into().unwrap()),
+            ext_timeout: None,
+            ext_ts_stack: has(5).then(|| request::ext::TsStackType {
+                ts_stack: TimestampStack {
+                    conf_flags: 1,
+                    stack: vec![
+                        Interception {
+                            flags: 1,
+                            timestamp: vec![],
+                        };
+                        2
+                    ],
+                },
+            }),
+            payload: RequestBody::Query(Query::default()),
+        };
+        for came_with_ms in [None, Some(100), Some(200), Some(16_500)] {
+            let lifetime_ms = came_with_ms.unwrap_or(default.as_millis() as u64);
+            for waited_ms in [1, 50, lifetime_ms - 1] {
+                let mut request = request.clone();
+                request.ext_timeout = came_with_ms.map(Duration::from_millis);
+                let rig = Rig::new(HandoverConf {
+                    data_bytes: 1 << 20,
+                    ..conf()
+                });
+                let msg = NetworkMessage::from(NetworkBody::Request(request.clone()));
+                let lifetime = RequestLifetime {
+                    expiry: rig.at(lifetime_ms),
+                    branch: None,
+                };
+                let mut prepared = rig
+                    .sender
+                    .prepare(msg.as_ref(), Some(&lifetime), rig.at(0))
+                    .unwrap();
+                let Some(Item::Entry(entry)) = prepared.item.front_mut() else {
+                    panic!("a query is an entry");
+                };
+                task::forward_remaining_lifetime(entry, rig.at(waited_ms), default);
+
+                request.ext_timeout = Some(Duration::from_millis(lifetime_ms - waited_ms));
+                let expected = NetworkMessage::from(NetworkBody::Request(request));
+                let mut bytes = Vec::new();
+                Zenoh080::new()
+                    .write(&mut (&mut bytes).writer(), expected.as_ref())
+                    .unwrap();
+                assert_eq!(
+                    &entry.bytes[entry.skip..],
+                    bytes,
+                    "extensions {set:06b}, came with {came_with_ms:?} ms, after {waited_ms} ms"
+                );
+            }
         }
     }
 }

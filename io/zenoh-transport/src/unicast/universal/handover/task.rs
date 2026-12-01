@@ -28,18 +28,19 @@ use zenoh_buffers::{
 };
 use zenoh_codec::{RCodec, WCodec, Zenoh080, Zenoh080Bounded};
 use zenoh_protocol::{
+    common::iext,
     core::{CongestionControl, Encoding, ExprId, ExprLen, Priority, Reliability, WireExpr},
-    network::{ext, NetworkBody, NetworkMessage, NetworkMessageExt, Request, RequestId, Response},
+    network::{ext, request, NetworkBody, NetworkMessage, NetworkMessageExt, RequestId, Response},
     transport::{
         fragment::{self, FragmentHeader},
         frame::{self, FrameHeader},
     },
-    zenoh::{self, Query, RequestBody, ResponseBody},
+    zenoh::{self, ResponseBody},
 };
 
 use super::{
     encoded_len, loss_charge, Charge, Class, CloseReason, Entry, Item, PoolKind, Sender, Start,
-    UndeliveredReason, ENTRY_CHARGE, LOSS_CAPACITY, LOSS_CHARGE, REPLIES_DROPPED,
+    UndeliveredReason, ENTRY_CHARGE, HEAD_ROOM, LOSS_CAPACITY, LOSS_CHARGE, REPLIES_DROPPED,
 };
 use crate::common::{
     batch::{Encode, WBatch},
@@ -1078,9 +1079,11 @@ pub(super) fn remaining_lifetime(
 }
 
 /// A query forwards the lifetime that its routing branch has left when it is started. When
-/// that is not the timeout it came with, its head is written again in front of its unchanged
-/// body: decoded from its own bytes, given the new timeout, and encoded by the codec into the
-/// room that the entry keeps for it.
+/// that is not the timeout it came with, the timeout is written into its head where the head
+/// stands, in front of its unchanged body: the head is not decoded, nothing is asked of the
+/// allocator, and the result is byte for byte what the codec writes for the query with that
+/// timeout. A head can hold what is many times its length when it is decoded (a full stack of
+/// timestamps): the query is charged for none of that, so none of it is made.
 pub(super) fn forward_remaining_lifetime(
     entry: &mut Entry,
     now: Instant,
@@ -1093,39 +1096,161 @@ pub(super) fn forward_remaining_lifetime(
     if timeout == meta.timeout {
         return;
     }
-    let body_offset = meta.body_offset;
-    let Some(head) = entry.bytes.get(entry.skip..body_offset) else {
+    // A timeout is never taken away: a query that came with one keeps one.
+    let Some(timeout) = timeout else {
         return;
     };
-    // The head with an empty body is a whole query for the codec.
-    let codec = Zenoh080::new();
-    let mut scratch = Vec::with_capacity(head.len() + 16);
-    scratch.extend_from_slice(head);
-    let head_len = scratch.len();
-    let empty_body = RequestBody::Query(Query::default());
-    if codec
-        .write(&mut (&mut scratch).writer(), &empty_body)
+    let (skip, body_offset) = (entry.skip, meta.body_offset);
+    let Some(place) = entry
+        .bytes
+        .get(skip..body_offset)
+        .and_then(TimeoutPlace::find)
+    else {
+        tracing::error!(
+            "hand-over sender: the head of a query is not what the codec writes; sent as it came"
+        );
+        return;
+    };
+    // The extension as the codec writes it, with its mark that another one follows.
+    let mut room = [0_u8; HEAD_ROOM];
+    let mut writer = (&mut room[..]).writer();
+    let extension = request::ext::Timeout::new(timeout.as_millis() as u64);
+    if Zenoh080::new()
+        .write(&mut writer, (&extension, place.more))
         .is_err()
     {
         return;
     }
-    let body_len = scratch.len() - head_len;
-    let decoded: Result<Request, _> = codec.read(&mut scratch.as_slice().reader());
-    let Ok(mut request) = decoded else {
-        tracing::error!("hand-over sender: the head of a query does not decode; sent as it came");
+    let len = HEAD_ROOM - writer.len();
+    // The part of the head in front of the timeout moves by the difference of the lengths:
+    // into the room in front of the head, or towards the body when the timeout got shorter.
+    let Some(start) = (skip + place.len).checked_sub(len) else {
+        tracing::error!("hand-over sender: no room for the timeout of a query; sent as it came");
         return;
     };
-    request.ext_timeout = timeout;
-    scratch.clear();
-    if codec.write(&mut (&mut scratch).writer(), &request).is_err() || scratch.len() < body_len {
-        return;
+    if place.len == 0 {
+        // A new extension: what stands in front of it says that one follows.
+        match place.before {
+            Some(before) => entry.bytes[skip + before] |= iext::FLAG_Z,
+            None => entry.bytes[skip] |= request::flag::Z,
+        }
     }
-    scratch.truncate(scratch.len() - body_len);
-    // A timeout takes less than the room in front of the head.
-    let Some(start) = body_offset.checked_sub(scratch.len()) else {
-        tracing::error!("hand-over sender: no room for the head of a query; sent as it came");
-        return;
-    };
-    entry.bytes[start..body_offset].copy_from_slice(&scratch);
+    entry.bytes.copy_within(skip..skip + place.at, start);
+    let at = start + place.at;
+    entry.bytes[at..at + len].copy_from_slice(&room[..len]);
     entry.skip = start;
+}
+
+/// Where the timeout of an encoded query stands in its head, or where the codec would write
+/// one.
+struct TimeoutPlace {
+    /// From the start of the head.
+    at: usize,
+    /// The length of the timeout that stands there; 0 when the query has none.
+    len: usize,
+    /// An extension follows it.
+    more: bool,
+    /// The extension in front of it, from the start of the head; `None` when it is, or would
+    /// be, the first one.
+    before: Option<usize>,
+}
+
+impl TimeoutPlace {
+    /// Reads the head of a query as the codec writes it (`commons/zenoh-codec`,
+    /// `network/request.rs`): its header, its id, its key expression, then its extensions in
+    /// the order of the codec, each with the mark that another one follows. Only their
+    /// lengths are read. `None` when the head is anything else.
+    fn find(head: &[u8]) -> Option<Self> {
+        use zenoh_protocol::{
+            common::imsg,
+            network::{id, request::ext},
+        };
+
+        /// The value of an integer of variable length, and the position behind it.
+        fn integer(head: &[u8], mut at: usize) -> Option<(u64, usize)> {
+            let mut value = 0_u64;
+            for shift in (0..64).step_by(7) {
+                let byte = *head.get(at)?;
+                at += 1;
+                if shift == 56 {
+                    // The ninth byte has eight bits of the value.
+                    return Some((value | ((byte as u64) << shift), at));
+                }
+                value |= ((byte & 0x7f) as u64) << shift;
+                if byte & 0x80 == 0 {
+                    return Some((value, at));
+                }
+            }
+            None
+        }
+
+        let header = *head.first()?;
+        if imsg::mid(header) != id::REQUEST {
+            return None;
+        }
+        let (_id, at) = integer(head, 1)?;
+        let (_scope, mut at) = integer(head, at)?;
+        if imsg::has_flag(header, request::flag::N) {
+            let (len, suffix) = integer(head, at)?;
+            at = suffix.checked_add(usize::try_from(len).ok()?)?;
+        }
+        let mut more = imsg::has_flag(header, request::flag::Z);
+        let mut before = None;
+        loop {
+            if !more {
+                // It would be the last extension. The head ends where its extensions end.
+                return (at == head.len()).then_some(Self {
+                    at,
+                    len: 0,
+                    more: false,
+                    before,
+                });
+            }
+            let start = at;
+            let extension = *head.get(at)?;
+            at += 1;
+            match extension & iext::ENC_MASK {
+                iext::ENC_UNIT => {}
+                iext::ENC_Z64 => at = integer(head, at)?.1,
+                iext::ENC_ZBUF => {
+                    let (len, body) = integer(head, at)?;
+                    at = body.checked_add(usize::try_from(len).ok()?)?;
+                }
+                _ => return None,
+            }
+            if at > head.len() {
+                return None;
+            }
+            let id = iext::eid(extension);
+            if id == ext::Timeout::ID {
+                return Some(Self {
+                    at: start,
+                    len: at - start,
+                    more: imsg::has_flag(extension, iext::FLAG_Z),
+                    before,
+                });
+            }
+            if id == ext::NodeId::ID || id == ext::TsStack::ID {
+                // The codec writes these behind the timeout.
+                return Some(Self {
+                    at: start,
+                    len: 0,
+                    more: true,
+                    before,
+                });
+            }
+            if ![
+                ext::QoS::ID,
+                ext::Timestamp::ID,
+                ext::Target::ID,
+                ext::Budget::ID,
+            ]
+            .contains(&id)
+            {
+                return None;
+            }
+            before = Some(start);
+            more = imsg::has_flag(extension, iext::FLAG_Z);
+        }
+    }
 }

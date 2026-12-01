@@ -400,9 +400,9 @@ pub(super) struct Charge {
     pub(super) bytes: usize,
 }
 
-/// Room kept in front of an encoded query: its head is written again, in place, when the
-/// query is started with another timeout than it came with, and a timeout takes this much at
-/// most.
+/// Room kept in front of an encoded query: when the query is started with another timeout
+/// than it came with, the timeout is written into its head, in place, and the part of the
+/// head in front of it moves into this room. A timeout takes this much at most.
 pub(super) const HEAD_ROOM: usize = 12;
 
 /// What a query needs to be sent with the lifetime that its routing branch has left when it is
@@ -723,14 +723,15 @@ impl Sender {
         if undeclares_key.is_some() {
             bytes_charged += PARK_CHARGE;
         }
-        // A query keeps room for another timeout in front of its head, and is charged what
-        // writing its head again needs when it is started: a copy of the head and its key.
+        // A query keeps room for another timeout in front of its head: when it is started
+        // with less time than it came with, the timeout is written into its head where the
+        // head stands, and nothing is asked of the allocator for it.
         let mut head = None;
         if let NetworkBodyRef::Request(r) = msg.body {
             let mut counter = Counter(0);
             let _ = Zenoh080::new().write(&mut counter, &r.payload);
             let head_len = len.saturating_sub(counter.0);
-            bytes_charged += REQUEST_CHARGE + HEAD_ROOM + 2 * head_len + 16 + 2 * ALLOCATION;
+            bytes_charged += REQUEST_CHARGE + HEAD_ROOM;
             head = Some(head_len);
         }
         let room = head.map_or(0, |_| HEAD_ROOM);
