@@ -992,6 +992,8 @@ mod heap {
     thread_local! {
         static ASKED: Cell<usize> = const { Cell::new(0) };
         static GIVEN_BACK: Cell<usize> = const { Cell::new(0) };
+        /// The allocations that the thread gave back.
+        static FREES: Cell<usize> = const { Cell::new(0) };
     }
 
     fn count(asked: usize, given_back: usize) {
@@ -1019,6 +1021,7 @@ mod heap {
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             System.dealloc(ptr, layout);
             count(0, layout.size());
+            let _ = FREES.try_with(|frees| frees.set(frees.get() + 1));
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
@@ -1045,6 +1048,11 @@ mod heap {
                 asked: ASKED.with(Cell::get),
                 given_back: GIVEN_BACK.with(Cell::get),
             }
+        }
+
+        /// The allocations that the thread has given back so far.
+        pub(super) fn frees() -> usize {
+            FREES.with(Cell::get)
         }
 
         /// The bytes that the thread has asked for since.
@@ -1135,6 +1143,174 @@ fn queries_that_are_given_up_leave_nothing_behind() {
     );
 }
 
+// A sender that ends gives its worker back between the steps of its end, and what it has given
+// back to the budgets by then is another link's to take. So at each of these moments it holds
+// no more than its remaining messages are charged: the place of a discarded message in the
+// queue of its priority, among the queries whose branch ends early, among the uses of a key
+// expression id and among the undeclarations that wait has gone before its charge. And a step
+// gives a bounded number of allocations back: nothing that grew with the traffic is left to be
+// destroyed at once, in the last step.
+#[tokio::test]
+async fn a_sender_that_ends_holds_no_more_than_it_is_charged() {
+    let early = || -> Vec<NetworkMessage> {
+        (0..12_000)
+            .map(|rid| query(rid, Some(Duration::from_millis(100))))
+            .collect()
+    };
+    ends_holding_what_it_is_charged("queries whose branch ends early", early(), true).await;
+    ends_holding_what_it_is_charged("the same, not yet sorted", early(), false).await;
+    ends_holding_what_it_is_charged(
+        "undeclarations that wait for the uses of their ids",
+        (1..=20_000)
+            .map(|id| put_key(Priority::Background, 16, id))
+            .chain((1..=20_000).map(undeclare_key))
+            .collect(),
+        true,
+    )
+    .await;
+    ends_holding_what_it_is_charged(
+        "small publications",
+        (0..20_000).map(|_| put(DATA, 1)).collect(),
+        true,
+    )
+    .await;
+    ends_holding_what_it_is_charged(
+        "replies and finals",
+        (0..4_000)
+            .map(|rid| reply_on(rid, 16, "robot/srv/some/key".into()))
+            .chain((0..4_000).map(fin))
+            .collect(),
+        true,
+    )
+    .await;
+}
+
+/// Hands `msgs` over to a sender whose link is writing, lets the task sort them (`sorted`) or
+/// not, and ends the sender in steps. After each step, what the thread has asked of the
+/// allocator since the messages were handed over and not given back is compared with what the
+/// budgets still count, and the allocations that the step gave back are counted.
+async fn ends_holding_what_it_is_charged(kind: &str, msgs: Vec<NetworkMessage>, sorted: bool) {
+    use std::future::Future;
+
+    /// A discarded message gives back its bytes, its entry, what it keeps as a query, its node
+    /// in what was handed over and, now and then, a node of a table: fewer than this.
+    const FREES_PER_ENTRY: usize = 8;
+
+    let mut rig = Rig::new(HandoverConf {
+        data_bytes: 32 << 20,
+        large_bytes: 32 << 20,
+        reserve_min_bytes: 64 * 1024,
+        reserve_max_bytes: 32 << 20,
+        ..conf()
+    });
+    // A write is pending: what is handed over stays with the sender.
+    rig.admit(&put(DATA, 900), 0).unwrap();
+    assert!(rig.start_write(0));
+
+    let used = rig.used() as isize;
+    let mark = heap::Mark::new();
+    for msg in &msgs {
+        rig.admit(msg, 0).unwrap();
+    }
+    if sorted {
+        assert!(!rig.start_write(0));
+        assert_eq!(rig.closed, None, "{kind}");
+        assert_eq!(rig.task.as_ref().unwrap().nodes(), msgs.len() + 1, "{kind}");
+    }
+
+    let mut abort = std::pin::pin!(rig.task.take().unwrap().abort_in_steps());
+    let mut steps = 0;
+    loop {
+        let frees = heap::Mark::frees();
+        let poll = std::future::poll_fn(|cx| std::task::Poll::Ready(abort.as_mut().poll(cx))).await;
+        steps += 1;
+        let status = rig.sender.status();
+        let (held, charged) = (mark.held(), rig.used() as isize - used);
+        assert!(
+            held <= charged + SENDER_FIXED as isize,
+            "{kind}, step {steps} of the end ({} discarded): {held} bytes held, {charged} \
+             charged",
+            status.discarded_at_close
+        );
+        let freed = heap::Mark::frees() - frees;
+        assert!(
+            freed <= FREES_PER_ENTRY * task::QUANTUM + 64,
+            "{kind}, step {steps} of the end ({} discarded): {freed} allocations given back \
+             in one step",
+            status.discarded_at_close
+        );
+        if poll.is_ready() {
+            break;
+        }
+    }
+    assert!(steps > msgs.len() / task::QUANTUM, "{kind}: {steps} steps");
+    assert_eq!(rig.pool.in_use(), 0, "{kind}");
+    assert_eq!(rig.sender.status().discarded_at_close, msgs.len(), "{kind}");
+    let held = mark.held();
+    assert!(
+        held <= SENDER_FIXED as isize,
+        "{kind}, ended: {held} bytes held"
+    );
+}
+
+// The tables that grow with the traffic are charged for each entry what a table keeps for it
+// when the table is at its emptiest. That is when most of its entries have left it from all
+// over the table, not from one end: of 12,000 queries, five of every six are given up at the
+// end of their branch while the link is writing. What is left, in tables that have lost most
+// of their entries and a queue that has been moved to a smaller room, is held within its
+// charge, at every step on the way.
+#[test]
+fn what_is_left_in_tables_that_have_emptied_is_held_within_its_charge() {
+    const QUERIES: u32 = 12_000;
+    /// The first node of each table is not a message's: it is part of what a sender holds
+    /// whatever the traffic.
+    const FIRST_NODES: isize = 2 * 1024;
+    let mut rig = Rig::new(HandoverConf {
+        data_bytes: 32 << 20,
+        ..conf()
+    });
+    // A write is pending: what is handed over stays with the sender.
+    rig.admit(&put(DATA, 900), 0).unwrap();
+    assert!(rig.start_write(0));
+
+    let used = rig.used() as isize;
+    let mark = heap::Mark::new();
+    let stays = |rid: u32| rid % 6 == 0;
+    for rid in 0..QUERIES {
+        let branch_end_ms = if stays(rid) { 9_000 } else { 50 };
+        rig.admit_until(&query(rid, None), 0, branch_end_ms)
+            .unwrap();
+    }
+    assert!(!rig.start_write(0));
+    assert_eq!(rig.task.as_ref().unwrap().nodes(), QUERIES as usize + 1);
+
+    let leaving = (0..QUERIES).filter(|rid| !stays(*rid)).count();
+    let now = rig.at(60);
+    let (mut given_up, mut steps) = (0, 0);
+    while given_up < leaving {
+        match rig.task.as_mut().unwrap().step(now) {
+            Step::Idle(_) | Step::Again => {}
+            _ => panic!("the link is writing, and nothing closes the sender"),
+        }
+        let reported = rig.undelivered();
+        assert!(reported.iter().all(|(rid, _)| !stays(*rid)));
+        given_up += reported.len();
+        steps += 1;
+        assert!(steps <= 2 * leaving, "the queries are not given up");
+        let (held, charged) = (mark.held(), rig.used() as isize - used);
+        assert!(
+            held <= charged + FIRST_NODES,
+            "{given_up} queries given up: {held} bytes held, {charged} charged"
+        );
+    }
+    assert_eq!(rig.closed, None);
+    assert_eq!(rig.sender.status().expired, leaving);
+    assert_eq!(
+        rig.task.as_ref().unwrap().nodes(),
+        QUERIES as usize - leaving + 1
+    );
+}
+
 /// Hands `msgs` over to a sender whose link is writing, lets the task sort them, and then
 /// lets everything be sent. At each of these moments, what the thread has asked of the
 /// allocator since the first of them and not given back is compared with what the budgets
@@ -1203,13 +1379,21 @@ fn holds_what_it_is_charged(kind: &str, msgs: Vec<NetworkMessage>) {
 }
 
 // What a message is charged besides its bytes stays a few hundred bytes: the budgets of a
-// rule are sized in messages with these numbers (64-bit: an entry 288, a use of a key id 63
-// more, an undeclaration 191 more, a query 391 more and twice its head, the record of a
-// refused reply 99).
+// rule are sized in messages with these numbers.
 const _: () = {
     assert!(ENTRY_CHARGE >= 128 && ENTRY_CHARGE <= 384);
     assert!(KEY_CHARGE <= 128 && PARK_CHARGE <= 256 && REQUEST_CHARGE <= 512);
     assert!(LOSS_CHARGE <= 192);
+};
+
+// The numbers that the description of the budgets gives for a 64-bit target: an entry 288, a
+// use of a key expression id 28 more, an undeclaration 108 more, a query 224 more and the
+// room for its timeout, the record of a refused reply 99. A change of a kept type that moves
+// one of them is a change of how many messages a budget holds, and is to be said there.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const _: () = {
+    assert!(ENTRY_CHARGE == 288 && KEY_CHARGE == 28 && PARK_CHARGE == 108);
+    assert!(REQUEST_CHARGE == 224 && HEAD_ROOM == 12 && LOSS_CHARGE == 99);
 };
 
 // A message that is refused for its budget asks nothing of the allocator: the room is taken

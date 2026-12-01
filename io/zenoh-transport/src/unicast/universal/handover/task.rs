@@ -16,7 +16,7 @@
 //! fragments, ages and the decision to close.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, LinkedList, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, LinkedList, VecDeque},
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
@@ -78,17 +78,13 @@ struct Emission {
 const MIN_CAPACITY: usize = 32;
 
 /// Gives back the room that a queue keeps for entries that have left it: what a burst needed
-/// is not kept after the burst.
+/// is not kept after the burst. The queue is moved to a smaller room for that: the entries
+/// that it still holds, fewer than a quarter of the room that it had, are copied. A queue
+/// that loses its entries one by one is moved again only when it holds half of what it held
+/// at the last move.
 fn trim<T>(queue: &mut VecDeque<T>) {
     if queue.capacity() > MIN_CAPACITY && queue.len() < queue.capacity() / 4 {
         queue.shrink_to((queue.len() * 2).max(MIN_CAPACITY));
-    }
-}
-
-/// [`trim`] for the tables of the task.
-fn trim_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
-    if map.capacity() > MIN_CAPACITY && map.len() < map.capacity() / 4 {
-        map.shrink_to((map.len() * 2).max(MIN_CAPACITY));
     }
 }
 
@@ -110,10 +106,12 @@ pub(crate) struct SenderTask {
     unclassified: LinkedList<Item>,
     /// One queue per priority (one in all without QoS), in the order of admission.
     lanes: Vec<Lane>,
-    /// Messages not yet written that refer to a key expression id of the sender.
-    key_uses: HashMap<ExprId, u32>,
+    /// Messages not yet written that refer to a key expression id of the sender. This table,
+    /// the next one and the two ordered sets grow with the traffic: each gives the room of an
+    /// entry back when the entry leaves, without moving the others.
+    key_uses: BTreeMap<ExprId, u32>,
     /// Undeclarations that wait for the last use of their id.
-    parked: HashMap<ExprId, Box<Entry>>,
+    parked: BTreeMap<ExprId, Box<Entry>>,
     /// The same by admission: the oldest first.
     parked_ages: BTreeSet<(Instant, ExprId)>,
     /// The queued queries whose routing branch ends before their age limit, by that end, with
@@ -151,8 +149,8 @@ impl SenderTask {
             priorities: priorities.to_vec(),
             unclassified: LinkedList::new(),
             lanes: (0..lanes).map(|_| Lane::default()).collect(),
-            key_uses: HashMap::new(),
-            parked: HashMap::new(),
+            key_uses: BTreeMap::new(),
+            parked: BTreeMap::new(),
             parked_ages: BTreeSet::new(),
             early: BTreeSet::new(),
             taken: 0,
@@ -861,10 +859,8 @@ impl SenderTask {
             return;
         }
         self.key_uses.remove(&id);
-        trim_map(&mut self.key_uses);
         if let Some(entry) = self.parked.remove(&id) {
             self.parked_ages.remove(&(entry.admitted, id));
-            trim_map(&mut self.parked);
             let lane = &mut self.lanes[entry.lane];
             lane.swept += 1;
             lane.queue.push_front(entry);
@@ -921,6 +917,12 @@ impl SenderTask {
     /// Ends the sender: nothing is admitted any more; what was not started is discarded (the
     /// queries are reported); every reservation is given back. Discards at most `budget`
     /// entries in one call: `false` when more is left for the next call. Ends once.
+    ///
+    /// Between two calls another sender may take what this one has given back to the budgets.
+    /// So an entry leaves every queue and table that has a place for it, and the room of that
+    /// place is given back, before its charge is: at the end of each call the sender holds no
+    /// more than what is still charged. Nothing that grew with the traffic is left to be
+    /// destroyed in the last call.
     fn teardown(&mut self, mut budget: usize) -> bool {
         if self.torn_down {
             return true;
@@ -928,7 +930,8 @@ impl SenderTask {
         self.close_intake();
         while let Some(item) = self.unclassified.pop_front() {
             match item {
-                Item::Entry(entry) => self.discard_at_close(entry),
+                // Not sorted: it has no place in a queue or a table of the task yet.
+                Item::Entry(entry) => self.discard_at_close(entry, false),
                 Item::ReplyLost(_, key, _) => {
                     self.sender.loss_record_consumed();
                     self.sender.release(&Charge {
@@ -945,47 +948,42 @@ impl SenderTask {
         for l in 0..self.lanes.len() {
             if let Some(emission) = self.lanes[l].emitting.take() {
                 // Started: it may have been received in part; it is not reported as unsent.
-                self.sender.forget(&emission.entry);
+                self.forget_at_close(&emission.entry);
             }
             self.lanes[l].swept = 0;
             while let Some(entry) = self.lanes[l].queue.pop_front() {
-                self.discard_at_close(entry);
+                // The queue gives back the room of the entry before the entry its charge.
+                trim(&mut self.lanes[l].queue);
+                self.discard_at_close(entry, true);
                 budget -= 1;
                 if budget == 0 {
                     return false;
                 }
             }
-            self.lanes[l].queue = VecDeque::new();
         }
         while let Some((_, id)) = self.parked_ages.pop_first() {
             if let Some(entry) = self.parked.remove(&id) {
-                self.discard_at_close(entry);
+                self.discard_at_close(entry, true);
             }
             budget -= 1;
             if budget == 0 {
                 return false;
             }
         }
-        self.parked = HashMap::new();
-        self.early = BTreeSet::new();
-        while let Some(entry) = self.flight.pop() {
+        // At most `QUANTUM` of them: what one batch takes.
+        for entry in std::mem::take(&mut self.flight) {
             // In a batch that was given to the link: not reported as unsent.
-            self.sender.forget(&entry);
-            budget -= 1;
-            if budget == 0 {
-                return false;
-            }
+            self.forget_at_close(&entry);
         }
-        self.flight = Vec::new();
-        // At most `LOSS_CAPACITY` of them.
-        for _ in self.lost.drain() {
-            self.sender.release(&Charge {
-                kind: PoolKind::Reserve,
-                bytes: LOSS_CHARGE,
-            });
-        }
+        // At most `LOSS_CAPACITY` of them, in a table that is as large.
+        self.sender.release(&Charge {
+            kind: PoolKind::Reserve,
+            bytes: self.lost.len() * LOSS_CHARGE,
+        });
         self.lost = HashSet::new();
-        self.key_uses = HashMap::new();
+        // Every entry took its place out of them as it went.
+        debug_assert!(self.parked.is_empty() && self.early.is_empty());
+        debug_assert!(self.key_uses.is_empty());
         self.torn_down = true;
         self.sender.release_minimum();
         self.sender.wake.notify_one();
@@ -994,7 +992,8 @@ impl SenderTask {
     }
 
     /// Discards an entry that was not started when the sender ends; a query is reported.
-    fn discard_at_close(&mut self, mut entry: Box<Entry>) {
+    /// `sorted`: the task had taken it into its queues and tables.
+    fn discard_at_close(&mut self, mut entry: Box<Entry>, sorted: bool) {
         self.sender
             .counters
             .discarded_at_close
@@ -1003,7 +1002,27 @@ impl SenderTask {
             self.sender
                 .give_up_request(meta.token, UndeliveredReason::NotDelivered);
         }
-        self.sender.forget(&entry);
+        if sorted {
+            self.forget_at_close(&entry);
+        } else {
+            self.sender.forget(&entry);
+        }
+    }
+
+    /// Gives back what an entry holds when the sender ends: first its place among the queries
+    /// whose branch ends early and among the uses of its key expression id, then its charge.
+    /// No undeclaration is let go for a last use: it is discarded where it waits.
+    fn forget_at_close(&mut self, entry: &Entry) {
+        self.leaves(entry);
+        if let Some(id) = entry.key_use {
+            if let Some(uses) = self.key_uses.get_mut(&id) {
+                *uses -= 1;
+                if *uses == 0 {
+                    self.key_uses.remove(&id);
+                }
+            }
+        }
+        self.sender.forget(entry);
     }
 }
 

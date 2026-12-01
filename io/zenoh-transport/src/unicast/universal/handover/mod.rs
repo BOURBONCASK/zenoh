@@ -27,7 +27,7 @@
 
 use std::{
     any::Any,
-    collections::{HashMap, LinkedList, VecDeque},
+    collections::{BTreeMap, LinkedList, VecDeque},
     mem::size_of,
     num::NonZeroUsize,
     sync::{
@@ -89,25 +89,35 @@ pub(crate) const ENTRY_CHARGE: usize =
     // Its place in the queue of its priority, which keeps the room of four times what it
     // holds at most, and in the batch that carries it.
     + 4 * POINTER + 2 * POINTER;
-/// What a table of the sender keeps for one of its entries, in entries. A table is moved to a
-/// smaller one when it holds less than a quarter of its room: its buckets are at most 4.6
-/// times its entries, and 6.9 times for the moment of the move, when both tables exist.
+/// What a hashed table of the sender keeps for one of its entries, in entries. A table is
+/// moved to a smaller one when it holds less than a quarter of its room: its buckets are at
+/// most 4.6 times its entries, and 6.9 times for the moment of the move, when both tables
+/// exist. Only a table that holds a bounded number of entries is hashed (the queries with lost
+/// replies, at most [`LOSS_CAPACITY`]): moving one is work that grows with what it holds.
 const TABLE: usize = 7;
-/// What an ordered set of the task keeps for one of its elements, in elements.
-const ORDERED: usize = 3;
+/// What an ordered table of the sender keeps for one entry of `entry` bytes, at most. The
+/// tables that grow with the traffic are ordered ones: an entry is put in and taken out in a
+/// time that hardly depends on how many there are, never by moving the others, and the table
+/// gives its room back node by node as its entries leave. A node has room for eleven entries
+/// and holds five at least; one node in six also holds the pointers to twelve others; each is
+/// an allocation. The one node that may hold fewer, the root, is in [`SENDER_FIXED`].
+const fn ordered(entry: usize) -> usize {
+    let node = 2 * POINTER + 11 * entry + ALLOCATION;
+    node / 5 + 12 * POINTER / 30 + 1
+}
 /// What a message that refers to a key expression id of the sender is charged for the count of
 /// the uses of that id.
-pub(super) const KEY_CHARGE: usize = TABLE * (size_of::<(ExprId, u32)>() + 1);
+pub(super) const KEY_CHARGE: usize = ordered(size_of::<(ExprId, u32)>());
 /// What an undeclaration is charged for the wait for the last use of its id.
 pub(super) const PARK_CHARGE: usize =
-    TABLE * (size_of::<(ExprId, Box<Entry>)>() + 1) + ORDERED * size_of::<(Instant, ExprId)>();
+    ordered(size_of::<(ExprId, Box<Entry>)>()) + ordered(size_of::<(Instant, ExprId)>());
 /// What a query is charged for what it keeps besides its bytes, for its place among the
 /// queries whose routing branch ends early, and for its place among those that have not
 /// started.
 pub(super) const REQUEST_CHARGE: usize = size_of::<RequestMeta>()
     + ALLOCATION
-    + ORDERED * size_of::<(Instant, u64, usize)>()
-    + TABLE * (size_of::<(u64, Waiting)>() + 1);
+    + ordered(size_of::<(Instant, u64, usize)>())
+    + ordered(size_of::<(u64, Waiting)>());
 /// What a reply-loss record is charged, from its admission until the final of its query: its
 /// node in the list of what is handed over, then its query among those with lost replies.
 pub(crate) const LOSS_CHARGE: usize =
@@ -422,18 +432,10 @@ type Waiting = (RequestId, Option<Weak<dyn Any + Send + Sync>>);
 struct Unstarted {
     /// No query is started any more.
     stopped: bool,
-    waiting: HashMap<u64, Waiting>,
-}
-
-impl Unstarted {
-    /// Gives back the room of the queries that left the table: what a burst needed is not
-    /// kept after the burst, however its queries ended.
-    fn trim(&mut self) {
-        if self.waiting.capacity() > 32 && self.waiting.len() < self.waiting.capacity() / 4 {
-            let keep = (self.waiting.len() * 2).max(32);
-            self.waiting.shrink_to(keep);
-        }
-    }
+    /// By the name that the sender gave each query ([`RequestMeta::token`]). An ordered
+    /// table: the room of a query goes with the query, however it ends, and no query pays
+    /// for moving the others.
+    waiting: BTreeMap<u64, Waiting>,
 }
 
 /// What the task of the sender is told when it is about to start a query.
@@ -533,7 +535,6 @@ impl Drop for Prepared<'_> {
                     // Its branch ends with the transport, or by its timeout.
                     let mut requests = self.sender.requests.lock().unwrap();
                     requests.waiting.remove(&meta.token);
-                    requests.trim();
                 }
                 self.sender.forget(&entry);
             }
@@ -1026,7 +1027,6 @@ impl Sender {
             return Start::NoRoom;
         }
         requests.waiting.remove(&token);
-        requests.trim();
         Start::Started
     }
 
@@ -1035,7 +1035,6 @@ impl Sender {
     pub(super) fn give_up_request(&self, token: u64, reason: UndeliveredReason) {
         let mut requests = self.requests.lock().unwrap();
         if let Some((rid, branch)) = requests.waiting.remove(&token) {
-            requests.trim();
             // With the table locked: a report is either among those that `stop_requests`
             // returns, or made after it for a query that it did not see.
             self.report_undelivered(rid, reason, branch);
