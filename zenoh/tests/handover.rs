@@ -400,6 +400,119 @@ async fn a_stalled_uplink_does_not_hold_local_traffic() {
     }
 }
 
+// A publication that waits in the sender of a stalled link arrives under its own key when the
+// link forwards again, although the peer has retired a key expression id meanwhile.
+//
+// The cloud subscribes to `held/**` and to `held/key/**`: the second gives it an id for
+// `held/key`, which it declares to the robot. A publication of the robot on `held/key/x` is
+// routed to the cloud for the first subscription; on a link that does not hold messages it is
+// written with that id of the cloud. While the publication waits in the robot's sender, the
+// cloud undeclares the second subscription and retires the id with it. The first subscription
+// still wants the publication. A publication written with the id of the cloud would arrive
+// naming an id that the cloud does not know any more, and be dropped there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_publication_that_waited_arrives_after_the_peer_retired_a_key_expression_id() {
+    // Nothing leaves the budget while the link is stalled: the age limit is the close period
+    // of the test (30 s).
+    let pair = pair(r#"{ link_protocols: ["tcp"] }"#, &[]).await;
+    let received = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
+    let sink = received.clone();
+    pair.cloud
+        .declare_subscriber("held/**")
+        .callback(move |sample| {
+            let seen = (sample.key_expr().to_string(), number(sample.payload()));
+            sink.lock().unwrap().push(seen);
+        })
+        .background()
+        .await
+        .unwrap();
+    let narrow = pair.cloud.declare_subscriber("held/key/**").await.unwrap();
+    // Both subscriptions, and the id of the cloud for `held/key`, are known to the robot.
+    let start = Instant::now();
+    while received.lock().unwrap().is_empty() {
+        assert!(start.elapsed() < TIMEOUT, "no route for held/**");
+        let warm = pair.robot.put("held/key/warm", payload(u64::MAX, 8));
+        warm.congestion_control(CongestionControl::Block)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    received.lock().unwrap().clear();
+
+    // The link stops. Publications on another key, one at a time, until the sockets between
+    // the sender and the proxy absorb no more: the sender holds one, and its write is pending.
+    pair.proxy.stall_flow(Flow::Up);
+    let mut filled = 0;
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < TIMEOUT, "the link keeps writing");
+        let status = handover(&pair.robot).await;
+        if status["entries"].as_u64() == Some(0) {
+            let fill = pair.robot.put("held/fill", payload(1_000 + filled, 60_000));
+            fill.congestion_control(CongestionControl::Block)
+                .await
+                .unwrap();
+            filled += 1;
+            continue;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let later = handover(&pair.robot).await;
+        if later["entries"].as_u64() != Some(0) && later["sent"] == status["sent"] {
+            break;
+        }
+    }
+    // The publication that waits behind them.
+    pair.robot
+        .put("held/key/x", payload(7, 8))
+        .congestion_control(CongestionControl::Block)
+        .await
+        .unwrap();
+    let waiting = handover(&pair.robot).await;
+    assert!(waiting["entries"].as_u64().unwrap() >= 2, "{waiting}");
+    assert_eq!(
+        waiting["refused_link_budget"].as_u64(),
+        Some(0),
+        "{waiting}"
+    );
+
+    // The cloud retires its id for `held/key`, and tells the robot.
+    narrow.undeclare().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let still = handover(&pair.robot).await;
+    assert_eq!(still["sent"], waiting["sent"], "{still}");
+    assert_eq!(still["expired"].as_u64(), Some(0), "{still}");
+
+    // The link forwards again. A last publication on a key that the retired id never stood
+    // for arrives behind everything that waited.
+    pair.proxy.open();
+    pair.robot
+        .put("held/end", payload(9, 8))
+        .congestion_control(CongestionControl::Block)
+        .await
+        .unwrap();
+    until("what waited has arrived", || {
+        received.lock().unwrap().iter().any(|(_, n)| *n == 9)
+    })
+    .await;
+    let received = received.lock().unwrap().clone();
+    let small = received
+        .iter()
+        .filter(|(_, n)| *n < 1_000)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        small,
+        [("held/key/x".to_string(), 7), ("held/end".to_string(), 9)],
+        "the publication that waited is not delivered under its key"
+    );
+    assert_eq!(received.len() as u64, filled + 2, "{received:?}");
+    let admin = admin(&pair.robot).await;
+    for (reason, count) in admin["handover"]["closed_transports"].as_object().unwrap() {
+        assert_eq!(count.as_u64(), Some(0), "closed for {reason}");
+    }
+}
+
 /// A queryable of the cloud on `q/**` that counts its calls, and a route for publications on
 /// `fill/x`. Returns the counter.
 async fn asked_cloud(pair: &Pair) -> Arc<AtomicUsize> {
