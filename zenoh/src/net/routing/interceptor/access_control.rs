@@ -22,8 +22,8 @@ use std::{any::Any, collections::HashSet, iter, sync::Arc};
 
 use itertools::Itertools;
 use zenoh_config::{
-    AclConfig, AclMessage, CertCommonName, InterceptorFlow, Interface, Permission, Username,
-    ZenohId,
+    AclConfig, AclMessage, CertCommonName, InterceptorFlow, InterceptorLink, Interface, Permission,
+    Username, ZenohId,
 };
 use zenoh_keyexpr::keyexpr;
 use zenoh_link::LinkAuthId;
@@ -717,6 +717,53 @@ pub(crate) fn acl_interceptor_factories(
     Ok(res)
 }
 
+impl AclEnforcer {
+    /// Selects the configured subjects that one of the combinations of the given attributes of a
+    /// transport matches, each subject once.
+    ///
+    /// A subject is one entry of the policy map and decides the same whichever combination
+    /// selected it. A link that reports several network interfaces selects the same subjects once
+    /// per interface: kept once per combination, every permission check that ends in a denial
+    /// would walk the same rule trees once per interface.
+    fn auth_subjects(
+        &self,
+        username: Option<Username>,
+        interfaces: Vec<Option<Interface>>,
+        cert_common_names: Vec<Option<CertCommonName>>,
+        link_protocols: Vec<Option<InterceptorLink>>,
+        zid: ZenohId,
+    ) -> Vec<AuthSubject> {
+        let mut auth_subjects = Vec::new();
+        let mut auth_subject_ids = HashSet::new();
+
+        for ((((username, interface), cert_common_name), link_protocol), zid) in
+            iter::once(username)
+                .cartesian_product(interfaces)
+                .cartesian_product(cert_common_names)
+                .cartesian_product(link_protocols)
+                .cartesian_product(iter::once(Some(zid)))
+        {
+            let query = SubjectQuery {
+                interface,
+                cert_common_name,
+                username,
+                link_protocol,
+                zid,
+            };
+
+            for entry in self.enforcer.subject_store.query(&query) {
+                if auth_subject_ids.insert(entry.id) {
+                    auth_subjects.push(AuthSubject {
+                        id: entry.id,
+                        name: format!("{query}"),
+                    });
+                }
+            }
+        }
+        auth_subjects
+    }
+}
+
 impl InterceptorFactoryTrait for AclEnforcer {
     fn new_transport_unicast(
         &self,
@@ -772,30 +819,8 @@ impl InterceptorFactoryTrait for AclEnforcer {
             tracing::warn!("Transport returned multiple network interfaces, current ACL logic might incorrectly apply filters in this case!");
         }
 
-        let mut auth_subjects = HashSet::new();
-
-        for ((((username, interface), cert_common_name), link_protocol), zid) in
-            iter::once(username)
-                .cartesian_product(interfaces)
-                .cartesian_product(cert_common_names)
-                .cartesian_product(link_protocols)
-                .cartesian_product(iter::once(Some(zid)))
-        {
-            let query = SubjectQuery {
-                interface,
-                cert_common_name,
-                username,
-                link_protocol,
-                zid,
-            };
-
-            for entry in self.enforcer.subject_store.query(&query) {
-                auth_subjects.insert(AuthSubject {
-                    id: entry.id,
-                    name: format!("{query}"),
-                });
-            }
-        }
+        let auth_subjects =
+            self.auth_subjects(username, interfaces, cert_common_names, link_protocols, zid);
 
         let zid = match transport.get_zid() {
             Ok(zid) => zid,
@@ -804,8 +829,6 @@ impl InterceptorFactoryTrait for AclEnforcer {
                 return (None, None);
             }
         };
-        // FIXME: Investigate if `AuthSubject` can have duplicates above and try to avoid this conversion
-        let auth_subjects = auth_subjects.into_iter().collect::<Vec<AuthSubject>>();
         if auth_subjects.is_empty() {
             tracing::info!(
                 "{zid} did not match any configured ACL subject. Default permission `{:?}` will be applied on all messages",
@@ -1057,3 +1080,6 @@ impl AclActionMethods for IngressAclEnforcer {
         &self.subject
     }
 }
+
+#[cfg(test)]
+mod tests;
