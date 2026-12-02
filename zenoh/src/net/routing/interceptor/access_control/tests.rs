@@ -13,21 +13,47 @@
 //
 
 use std::{
+    any::Any,
     collections::{BTreeSet, HashSet},
     iter,
     str::FromStr,
-    sync::Arc,
+    sync::{atomic::Ordering, Arc, Barrier},
+    time::{Duration, Instant},
 };
 
 use itertools::Itertools;
+use tokio::time::timeout;
 use zenoh_config::{
     AclMessage, CertCommonName, Config, InterceptorFlow, InterceptorLink, Interface, Permission,
     Username, ZenohId,
 };
 use zenoh_keyexpr::{keyexpr, OwnedKeyExpr};
+use zenoh_link::EndPoint;
+use zenoh_protocol::{
+    core::ZenohIdProto,
+    network::{
+        interest::{InterestMode, InterestOptions},
+        Declare, DeclareBody, DeclareFinal, DeclareKeyExpr, DeclareQueryable, DeclareSubscriber,
+        DeclareToken, Interest, NetworkBody, NetworkMessage, NetworkMessageMut, Oam, Push, Request,
+        Response, ResponseFinal, UndeclareKeyExpr, UndeclareQueryable, UndeclareSubscriber,
+        UndeclareToken,
+    },
+    zenoh::{Del, PushBody, Put, Query, RequestBody},
+};
 
-use super::{AclEnforcer, AuthSubject};
-use crate::net::routing::interceptor::authorization::{PolicyEnforcer, SubjectQuery};
+use super::{AclContext, AclEnforcer, AuthSubject, Cache, EgressAclEnforcer, IngressAclEnforcer};
+use crate::{
+    config::WhatAmI,
+    net::routing::{
+        dispatcher::face::Face,
+        interceptor::{
+            authorization::{PolicyEnforcer, SubjectQuery},
+            tests as interceptor_tests, Interceptor, InterceptorContext, InterceptorFactory,
+            InterceptorTrait, InterceptorsChain,
+        },
+    },
+    open,
+};
 
 /// An access control shaped like the one of a router that bridges a device to a fleet service:
 /// everything is denied by default; one subject is selected by link protocol and interface (the
@@ -388,6 +414,14 @@ impl Rng {
         &items[self.below(items.len())]
     }
 
+    fn shuffled<T: Clone>(&mut self, items: &[T]) -> Vec<T> {
+        let mut items = items.to_vec();
+        for i in (1..items.len()).rev() {
+            items.swap(i, self.below(i + 1));
+        }
+        items
+    }
+
     /// A non-empty subset of `items`, in their order.
     fn some_of<'a, T>(&mut self, items: &'a [T]) -> Vec<&'a T> {
         let mut subset: Vec<&T> = items.iter().filter(|_| self.below(3) == 0).collect();
@@ -652,5 +686,930 @@ fn subjects_kept_once_decide_as_subjects_kept_per_combination() {
             assert_eq!(ids(&subjects), ids(&reference), "{context:?}");
             assert_same_decisions(&acl, &subjects, &reference, &keys, &context);
         }
+    }
+}
+
+/// The messages the access control tells apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Put,
+    Delete,
+    Query,
+    Reply,
+    DeclareSubscriber,
+    UndeclareSubscriber,
+    DeclareQueryable,
+    UndeclareQueryable,
+    DeclareToken,
+    UndeclareToken,
+    /// An interest in the current liveliness tokens.
+    LivelinessQuery,
+    /// An interest in the future liveliness tokens.
+    LivelinessSubscriber,
+    /// An interest in the current and future liveliness tokens.
+    LivelinessSubscriberWithHistory,
+    /// The end of an interest in liveliness tokens.
+    LivelinessSubscriberFinal,
+    /// An interest in something else than liveliness tokens.
+    OtherInterest,
+    DeclareKeyExpr,
+    UndeclareKeyExpr,
+    DeclareFinal,
+    ResponseFinal,
+    Oam,
+}
+
+const SHAPES: [Shape; 20] = [
+    Shape::Put,
+    Shape::Delete,
+    Shape::Query,
+    Shape::Reply,
+    Shape::DeclareSubscriber,
+    Shape::UndeclareSubscriber,
+    Shape::DeclareQueryable,
+    Shape::UndeclareQueryable,
+    Shape::DeclareToken,
+    Shape::UndeclareToken,
+    Shape::LivelinessQuery,
+    Shape::LivelinessSubscriber,
+    Shape::LivelinessSubscriberWithHistory,
+    Shape::LivelinessSubscriberFinal,
+    Shape::OtherInterest,
+    Shape::DeclareKeyExpr,
+    Shape::UndeclareKeyExpr,
+    Shape::DeclareFinal,
+    Shape::ResponseFinal,
+    Shape::Oam,
+];
+
+impl Shape {
+    fn message(self) -> NetworkMessage {
+        fn declare(body: DeclareBody) -> NetworkBody {
+            NetworkBody::Declare(Declare {
+                body,
+                ..Declare::rand()
+            })
+        }
+        fn interest(mode: InterestMode, options: InterestOptions) -> NetworkBody {
+            NetworkBody::Interest(Interest {
+                mode,
+                options,
+                ..Interest::rand()
+            })
+        }
+        let body = match self {
+            Shape::Put => NetworkBody::Push(Push {
+                payload: PushBody::Put(Put::rand()),
+                ..Push::rand()
+            }),
+            Shape::Delete => NetworkBody::Push(Push {
+                payload: PushBody::Del(Del::rand()),
+                ..Push::rand()
+            }),
+            Shape::Query => NetworkBody::Request(Request {
+                payload: RequestBody::Query(Query::rand()),
+                ..Request::rand()
+            }),
+            Shape::Reply => NetworkBody::Response(Response::rand()),
+            Shape::DeclareSubscriber => {
+                declare(DeclareBody::DeclareSubscriber(DeclareSubscriber::rand()))
+            }
+            Shape::UndeclareSubscriber => {
+                declare(DeclareBody::UndeclareSubscriber(UndeclareSubscriber::rand()))
+            }
+            Shape::DeclareQueryable => {
+                declare(DeclareBody::DeclareQueryable(DeclareQueryable::rand()))
+            }
+            Shape::UndeclareQueryable => {
+                declare(DeclareBody::UndeclareQueryable(UndeclareQueryable::rand()))
+            }
+            Shape::DeclareToken => declare(DeclareBody::DeclareToken(DeclareToken::rand())),
+            Shape::UndeclareToken => declare(DeclareBody::UndeclareToken(UndeclareToken::rand())),
+            Shape::LivelinessQuery => interest(InterestMode::Current, InterestOptions::TOKENS),
+            Shape::LivelinessSubscriber => interest(InterestMode::Future, InterestOptions::TOKENS),
+            Shape::LivelinessSubscriberWithHistory => {
+                interest(InterestMode::CurrentFuture, InterestOptions::TOKENS)
+            }
+            Shape::LivelinessSubscriberFinal => {
+                interest(InterestMode::Final, InterestOptions::TOKENS)
+            }
+            Shape::OtherInterest => {
+                interest(InterestMode::CurrentFuture, InterestOptions::KEYEXPRS)
+            }
+            Shape::DeclareKeyExpr => declare(DeclareBody::DeclareKeyExpr(DeclareKeyExpr::rand())),
+            Shape::UndeclareKeyExpr => {
+                declare(DeclareBody::UndeclareKeyExpr(UndeclareKeyExpr::rand()))
+            }
+            Shape::DeclareFinal => declare(DeclareBody::DeclareFinal(DeclareFinal::rand())),
+            Shape::ResponseFinal => NetworkBody::ResponseFinal(ResponseFinal::rand()),
+            Shape::Oam => NetworkBody::OAM(Oam::rand()),
+        };
+        body.into()
+    }
+
+    /// The permission the access control needs for this message in `flow`, `None` for a message
+    /// it lets through unchecked.
+    fn permission(self, flow: InterceptorFlow) -> Option<AclMessage> {
+        match self {
+            Shape::Put => Some(AclMessage::Put),
+            Shape::Delete => Some(AclMessage::Delete),
+            Shape::Query => Some(AclMessage::Query),
+            Shape::Reply => Some(AclMessage::Reply),
+            Shape::DeclareSubscriber | Shape::UndeclareSubscriber => {
+                Some(AclMessage::DeclareSubscriber)
+            }
+            Shape::DeclareQueryable | Shape::UndeclareQueryable => {
+                Some(AclMessage::DeclareQueryable)
+            }
+            Shape::DeclareToken | Shape::UndeclareToken => Some(AclMessage::LivelinessToken),
+            Shape::LivelinessQuery => Some(AclMessage::LivelinessQuery),
+            Shape::LivelinessSubscriber | Shape::LivelinessSubscriberWithHistory => {
+                Some(AclMessage::DeclareLivelinessSubscriber)
+            }
+            // The end of an interest is checked on its way out only.
+            Shape::LivelinessSubscriberFinal => {
+                (flow == InterceptorFlow::Egress).then_some(AclMessage::DeclareLivelinessSubscriber)
+            }
+            Shape::OtherInterest
+            | Shape::DeclareKeyExpr
+            | Shape::UndeclareKeyExpr
+            | Shape::DeclareFinal
+            | Shape::ResponseFinal
+            | Shape::Oam => None,
+        }
+    }
+
+    fn is_undeclaration(self) -> bool {
+        matches!(
+            self,
+            Shape::UndeclareSubscriber | Shape::UndeclareQueryable | Shape::UndeclareToken
+        )
+    }
+}
+
+fn messages() -> Vec<(Shape, NetworkMessage)> {
+    SHAPES
+        .into_iter()
+        .map(|shape| (shape, shape.message()))
+        .collect()
+}
+
+/// The permissions of one key as they were decided before this change: all nine when the key was
+/// declared, from the subjects kept once per combination of attributes.
+struct ReferenceEntry([Permission; 9]);
+
+impl ReferenceEntry {
+    fn new(
+        acl: &AclEnforcer,
+        reference_subjects: &[AuthSubject],
+        flow: InterceptorFlow,
+        key_expr: &keyexpr,
+    ) -> Self {
+        ReferenceEntry(MESSAGES.map(|message| {
+            reference_decision(&acl.enforcer, reference_subjects, flow, message, key_expr)
+        }))
+    }
+
+    fn permission(&self, message: AclMessage) -> Permission {
+        self.0[MESSAGES.iter().position(|m| *m == message).unwrap()]
+    }
+}
+
+/// Whether the access control let a message through before this change: with the entry of the key
+/// of the message, if the key had one, and with the key of the message, if it could be resolved.
+fn reference_outcome(
+    acl: &AclEnforcer,
+    reference_subjects: &[AuthSubject],
+    shape: Shape,
+    flow: InterceptorFlow,
+    key_expr: Option<&OwnedKeyExpr>,
+    entry: Option<&ReferenceEntry>,
+) -> bool {
+    let Some(message) = shape.permission(flow) else {
+        return true;
+    };
+    let decide = |key_expr: &OwnedKeyExpr| {
+        reference_decision(&acl.enforcer, reference_subjects, flow, message, key_expr)
+    };
+    let permission = if flow == InterceptorFlow::Ingress && shape.is_undeclaration() {
+        // An incoming undeclaration that names no key is left to the routing.
+        match (entry, key_expr) {
+            (Some(entry), _) => entry.permission(message),
+            (None, Some(key_expr)) => decide(key_expr),
+            (None, None) => Permission::Allow,
+        }
+    } else {
+        match (key_expr, entry) {
+            (None, _) => return false,
+            (Some(_), Some(entry)) => entry.permission(message),
+            (Some(key_expr), None) => decide(key_expr),
+        }
+    };
+    permission == Permission::Allow
+}
+
+fn acl_context(
+    acl: &AclEnforcer,
+    subject: Vec<AuthSubject>,
+    flow: InterceptorFlow,
+) -> Arc<AclContext> {
+    Arc::new(AclContext {
+        policy_enforcer: acl.enforcer.clone(),
+        subject,
+        zid: ZenohIdProto::from(Link::zid()),
+        flow,
+    })
+}
+
+#[cfg(feature = "stats")]
+fn drop_stats() -> zenoh_stats::DropStats {
+    use zenoh_protocol::core::WhatAmI;
+
+    let zid = ZenohIdProto::from(Link::zid());
+    zenoh_stats::StatsRegistry::new(zid, WhatAmI::Router, "test")
+        .unicast_transport_stats(zid, WhatAmI::Router, None)
+        .drop_stats(zenoh_stats::ReasonLabel::AccessControl)
+}
+
+/// The interceptors of one flow of a face, chained as a face holds them.
+fn chain(context: Arc<AclContext>) -> InterceptorsChain {
+    let interceptor: Interceptor = match context.flow {
+        InterceptorFlow::Ingress => Box::new(IngressAclEnforcer {
+            context,
+            #[cfg(feature = "stats")]
+            stats: drop_stats(),
+        }),
+        InterceptorFlow::Egress => Box::new(EgressAclEnforcer {
+            context,
+            #[cfg(feature = "stats")]
+            stats: drop_stats(),
+        }),
+    };
+    InterceptorsChain::new(vec![interceptor], 0)
+}
+
+type Entry = Box<dyn Any + Send + Sync>;
+
+/// What a face tells its interceptors about a message: the key expression the message resolves
+/// to and the entry of that key expression, if the face holds one.
+struct MessageContext<'a> {
+    expr: Option<&'a str>,
+    entry: Option<&'a Entry>,
+}
+
+impl InterceptorContext for MessageContext<'_> {
+    fn face(&self) -> Option<Face> {
+        None
+    }
+
+    fn full_expr(&self, _msg: &NetworkMessageMut) -> Option<&str> {
+        self.expr
+    }
+
+    fn get_cache(&self, _msg: &NetworkMessageMut) -> Option<&Entry> {
+        self.entry
+    }
+}
+
+fn intercept(
+    chain: &InterceptorsChain,
+    message: &mut NetworkMessage,
+    key_expr: Option<&OwnedKeyExpr>,
+    entry: Option<&Entry>,
+) -> bool {
+    let mut context = MessageContext {
+        expr: key_expr.map(|key_expr| key_expr.as_str()),
+        entry,
+    };
+    chain.intercept(&mut message.as_mut(), &mut context)
+}
+
+fn decisions(acl: &AclEnforcer) -> usize {
+    acl.enforcer.decisions.load(Ordering::Relaxed)
+}
+
+/// For every key, flow and message, with and without an entry and with and without a key, the
+/// access control lets through what it let through when all permissions were decided at the
+/// declaration of the key.
+fn assert_decides_as_reference(
+    acl: &AclEnforcer,
+    link: &Link,
+    keys: &[OwnedKeyExpr],
+    rng: &mut Rng,
+    context: &dyn std::fmt::Debug,
+) {
+    let mut messages = messages();
+    let reference_subjects = reference_auth_subjects(acl, link);
+    for flow in FLOWS {
+        let chain = chain(acl_context(acl, auth_subjects(acl, link), flow));
+        for (index, key) in keys.iter().enumerate() {
+            let reference = ReferenceEntry::new(acl, &reference_subjects, flow, key);
+            let expect = |shape: Shape, key_expr: Option<&OwnedKeyExpr>, with_entry: bool| {
+                reference_outcome(
+                    acl,
+                    &reference_subjects,
+                    shape,
+                    flow,
+                    key_expr,
+                    with_entry.then_some(&reference),
+                )
+            };
+            let entry = chain.compute_keyexpr_cache(key).unwrap();
+            // First use of every permission in an order that differs from key to key, then use
+            // of the decided permissions.
+            for round in ["first use", "second use"] {
+                for message in rng.shuffled(&(0..messages.len()).collect::<Vec<_>>()) {
+                    let (shape, message) = &mut messages[message];
+                    assert_eq!(
+                        intercept(&chain, message, Some(key), Some(&entry)),
+                        expect(*shape, Some(key), true),
+                        "{round} of {shape:?} ({flow:?}) on {key} for {context:?}"
+                    );
+                }
+            }
+            // A key without an entry: one with wildcards, or one the message completes with a
+            // suffix.
+            for (shape, message) in &mut messages {
+                assert_eq!(
+                    intercept(&chain, message, Some(key), None),
+                    expect(*shape, Some(key), false),
+                    "{shape:?} ({flow:?}) on {key} without an entry for {context:?}"
+                );
+            }
+            // A message whose key cannot be resolved, with a new entry and without one.
+            let entry = chain.compute_keyexpr_cache(key).unwrap();
+            for (shape, message) in &mut messages {
+                assert_eq!(
+                    intercept(&chain, message, None, Some(&entry)),
+                    expect(*shape, None, true),
+                    "{shape:?} ({flow:?}) without a key, entry of {key}, for {context:?}"
+                );
+                assert_eq!(
+                    intercept(&chain, message, None, None),
+                    expect(*shape, None, false),
+                    "{shape:?} ({flow:?}) without a key or an entry for {context:?}"
+                );
+            }
+            // A message that resolves to another key than the one of the entry it comes with
+            // (the two are looked up one after the other, and an id can be given to another key
+            // in between): the entry decided before this change, and still does, so that it never
+            // keeps a permission of another key.
+            let other = &keys[(index + 1) % keys.len()];
+            let entry = chain.compute_keyexpr_cache(key).unwrap();
+            for (shape, message) in &mut messages {
+                assert_eq!(
+                    intercept(&chain, message, Some(other), Some(&entry)),
+                    expect(*shape, Some(other), true),
+                    "{shape:?} ({flow:?}) on {other} with the entry of {key} for {context:?}"
+                );
+            }
+            for (shape, message) in &mut messages {
+                assert_eq!(
+                    intercept(&chain, message, Some(key), Some(&entry)),
+                    expect(*shape, Some(key), true),
+                    "{shape:?} ({flow:?}) on {key} after a message on {other} for {context:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn permissions_decided_on_first_use_equal_permissions_decided_at_declaration_fleet_shaped() {
+    let acl = acl_enforcer(FLEET_SHAPED_ACL);
+    let mut rng = Rng::new(0);
+    let mut keys = fleet_keys(180);
+    keys.extend(
+        [
+            "fleet/**",
+            "fleet/*/pub/cloud/**",
+            "**",
+            "*/fleet/group1/**",
+        ]
+        .map(|key| OwnedKeyExpr::new(key).unwrap()),
+    );
+    let links = [
+        Link::uplink(&["wlan0"]),
+        Link::uplink(&SEVEN_INTERFACES),
+        Link::local(),
+        Link {
+            username: Some("operator"),
+            interfaces: vec!["lo", "eth0", "wlan0"],
+            cert_common_name: None,
+            protocol: InterceptorLink::Tcp,
+        },
+        // A link no subject matches: the default permission applies.
+        Link {
+            username: None,
+            interfaces: vec![],
+            cert_common_name: None,
+            protocol: InterceptorLink::Ws,
+        },
+    ];
+    for link in links {
+        assert_decides_as_reference(&acl, &link, &keys, &mut rng, &link);
+    }
+}
+
+#[test]
+fn permissions_decided_on_first_use_equal_permissions_decided_at_declaration_generated() {
+    for seed in 0..120 {
+        let mut rng = Rng::new(seed);
+        let access_control = generated_acl(&mut rng);
+        let acl = acl_enforcer(&access_control);
+        let mut keys = (0..6).map(|_| generated_key(&mut rng)).collect::<Vec<_>>();
+        keys.extend((0..2).map(|_| OwnedKeyExpr::new(generated_pattern(&mut rng)).unwrap()));
+        for _ in 0..4 {
+            let link = generated_link(&mut rng);
+            let context = (seed, &link, &access_control);
+            assert_decides_as_reference(&acl, &link, &keys, &mut rng, &context);
+        }
+    }
+}
+
+/// An entry decides from the enforcer that created it, whichever enforcer uses it: a face whose
+/// interceptors are replaced can hand an entry of the new interceptors to a message that the
+/// previous ones are still filtering.
+#[test]
+fn entry_decides_from_the_enforcer_that_created_it() {
+    let acl = acl_enforcer(FLEET_SHAPED_ACL);
+    let previous_link = Link::local();
+    let link = Link::uplink(&SEVEN_INTERFACES);
+    let reference_subjects = reference_auth_subjects(&acl, &link);
+    let mut messages = messages();
+    let mut differing = 0;
+    for flow in FLOWS {
+        let previous = chain(acl_context(&acl, auth_subjects(&acl, &previous_link), flow));
+        let current = chain(acl_context(&acl, auth_subjects(&acl, &link), flow));
+        for key in fleet_keys(120) {
+            let reference = ReferenceEntry::new(&acl, &reference_subjects, flow, &key);
+            let entry = current.compute_keyexpr_cache(&key).unwrap();
+            let own_entry = previous.compute_keyexpr_cache(&key).unwrap();
+            for (shape, message) in &mut messages {
+                let expected = reference_outcome(
+                    &acl,
+                    &reference_subjects,
+                    *shape,
+                    flow,
+                    Some(&key),
+                    Some(&reference),
+                );
+                assert_eq!(
+                    intercept(&previous, message, Some(&key), Some(&entry)),
+                    expected,
+                    "{shape:?} ({flow:?}) on {key}, entry of the uplink used by the local link"
+                );
+                assert_eq!(
+                    intercept(&current, message, Some(&key), Some(&entry)),
+                    expected,
+                    "{shape:?} ({flow:?}) on {key}, entry of the uplink used by the uplink"
+                );
+                differing += (intercept(&previous, message, Some(&key), Some(&own_entry))
+                    != expected) as u32;
+            }
+        }
+    }
+    assert!(
+        differing > 100,
+        "the two links should decide differently on many of the messages: {differing}"
+    );
+}
+
+/// The purpose of deciding on first use: declaring keys to a new face, which happens while the
+/// routing tables are write-locked, decides nothing, and a message decides the one permission it
+/// needs, once.
+#[test]
+fn declaring_keys_decides_nothing_and_a_message_decides_what_it_needs() {
+    let acl = acl_enforcer(FLEET_SHAPED_ACL);
+    let link = Link::uplink(&SEVEN_INTERFACES);
+    let subjects = auth_subjects(&acl, &link);
+    assert_eq!(subjects.len(), 1);
+    let keys = fleet_keys(1000);
+    let mut messages = messages();
+    for flow in FLOWS {
+        let chain = chain(acl_context(&acl, subjects.clone(), flow));
+
+        let before = decisions(&acl);
+        let entries = keys
+            .iter()
+            .map(|key| chain.compute_keyexpr_cache(key).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decisions(&acl) - before,
+            0,
+            "decisions taken to create the entries of {} keys ({flow:?})",
+            keys.len()
+        );
+
+        // A message decides its own permission on its own key, from the one subject of the link.
+        let checked = messages
+            .iter_mut()
+            .filter(|(shape, _)| shape.permission(flow).is_some());
+        let mut decided = HashSet::new();
+        for (index, (shape, message)) in checked.enumerate() {
+            let permission = shape.permission(flow).unwrap();
+            for (key, entry) in [(&keys[0], &entries[0]), (&keys[index], &entries[index])] {
+                let before = decisions(&acl);
+                intercept(&chain, message, Some(key), Some(entry));
+                assert_eq!(
+                    decisions(&acl) - before,
+                    decided.insert((key, permission)) as usize,
+                    "decisions taken by {shape:?} ({flow:?}) on {key}"
+                );
+                let before = decisions(&acl);
+                intercept(&chain, message, Some(key), Some(entry));
+                assert_eq!(
+                    decisions(&acl) - before,
+                    0,
+                    "decisions taken by a second {shape:?} ({flow:?}) on {key}"
+                );
+            }
+        }
+        // All nine permissions on the first key and one permission on each of the other keys.
+        assert!(decided.len() >= 9 + 12, "{decided:?}");
+
+        // A message the access control lets through unchecked decides nothing.
+        let before = decisions(&acl);
+        for (shape, message) in &mut messages {
+            if shape.permission(flow).is_none() {
+                assert!(intercept(
+                    &chain,
+                    message,
+                    Some(&keys[1]),
+                    Some(&entries[999])
+                ));
+            }
+        }
+        assert_eq!(decisions(&acl) - before, 0);
+    }
+}
+
+/// The same purpose with real routers: a router that holds the subscriptions of a client is linked
+/// to a second router, declares each subscription to it under its own expression id, which gives
+/// each key an entry for both flows of the new face, and sends the declarations through the access
+/// control. That takes one decision per declaration, not nineteen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linking_a_router_decides_one_permission_per_declaration() {
+    const KEYS: usize = 200;
+    const TIMEOUT: Duration = Duration::from_secs(60);
+
+    fn config(mode: WhatAmI, connect: Option<&EndPoint>) -> Config {
+        let mut config = Config::default();
+        config.set_mode(Some(mode)).unwrap();
+        config.scouting.multicast.set_enabled(Some(false)).unwrap();
+        let listen = match mode {
+            WhatAmI::Router => vec!["tcp/127.0.0.1:0".parse().unwrap()],
+            _ => vec![],
+        };
+        config.listen.endpoints.set(listen).unwrap();
+        let connect = connect
+            .into_iter()
+            .map(|endpoint| endpoint.clone().into())
+            .collect();
+        config.connect.endpoints.set(connect).unwrap();
+        config
+    }
+
+    /// The number of decisions once no more are taken, i.e. once declarations have been handled.
+    async fn settled(acl: &AclEnforcer) -> usize {
+        let mut last = decisions(acl);
+        let mut quiet = 0;
+        while quiet < 5 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let now = decisions(acl);
+            quiet = if now == last { quiet + 1 } else { 0 };
+            last = now;
+        }
+        last
+    }
+
+    let acl = acl_enforcer(
+        r#"{
+            enabled: true,
+            default_permission: "deny",
+            subjects: [{ id: "any" }],
+            rules: [{
+                id: "allow_test",
+                permission: "allow",
+                flows: ["ingress", "egress"],
+                messages: [
+                    "put", "delete", "declare_subscriber", "query", "reply", "declare_queryable",
+                    "liveliness_token", "liveliness_query", "declare_liveliness_subscriber",
+                ],
+                key_exprs: ["test/acl/**"],
+            }],
+            policies: [{ rules: ["allow_test"], subjects: ["any"] }],
+        }"#,
+    );
+    // The router under test gets this access control for all its faces.
+    let router_id = ZenohId::from_str("ac1ac1").unwrap();
+    let enforcer = acl.enforcer.clone();
+    interceptor_tests::ID_TO_INTERCEPTOR_FACTORIES
+        .lock()
+        .unwrap()
+        .insert(
+            router_id,
+            Box::new(move || {
+                let factory: InterceptorFactory = Box::new(AclEnforcer {
+                    enforcer: enforcer.clone(),
+                });
+                vec![factory]
+            }),
+        );
+    let mut router_config = config(WhatAmI::Router, None);
+    router_config.set_id(Some(router_id)).unwrap();
+    let router = timeout(TIMEOUT, open(router_config))
+        .await
+        .unwrap()
+        .unwrap();
+    let endpoint = router
+        .info()
+        .locators()
+        .await
+        .into_iter()
+        .map(|locator| locator.to_endpoint())
+        .find(|endpoint| endpoint.to_string().starts_with("tcp/"))
+        .unwrap();
+
+    let client = timeout(TIMEOUT, open(config(WhatAmI::Client, Some(&endpoint))))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut subscribers = Vec::new();
+    for key in 0..KEYS {
+        let subscriber = client.declare_subscriber(format!("test/acl/key{key}"));
+        subscribers.push(timeout(TIMEOUT, subscriber).await.unwrap().unwrap());
+    }
+    let before = settled(&acl).await;
+    assert!(
+        before >= KEYS,
+        "the client's {KEYS} declarations went through the access control: {before} decisions"
+    );
+
+    let second_router = timeout(TIMEOUT, open(config(WhatAmI::Router, Some(&endpoint))))
+        .await
+        .unwrap()
+        .unwrap();
+    let decided = settled(&acl).await - before;
+    assert!(
+        decided >= KEYS,
+        "the {KEYS} subscriptions were declared to the second router: {decided} decisions"
+    );
+    assert!(
+        decided < 2 * KEYS,
+        "decisions taken while linking a router that holds {KEYS} subscriptions: {decided}"
+    );
+
+    drop(subscribers);
+    for session in [second_router, client, router] {
+        timeout(TIMEOUT, session.close()).await.unwrap().unwrap();
+    }
+    interceptor_tests::ID_TO_INTERCEPTOR_FACTORIES
+        .lock()
+        .unwrap()
+        .remove(&router_id);
+}
+
+/// Threads that use the same entries for the first time at the same time all get the permissions
+/// decided at declaration, and no permission one of them decided is lost to another.
+#[test]
+fn concurrent_first_use_decides_alike_and_keeps_every_permission() {
+    const THREADS: usize = 8;
+    const ROUNDS: u64 = 100;
+
+    let acl = acl_enforcer(FLEET_SHAPED_ACL);
+    let link = Link::uplink(&SEVEN_INTERFACES);
+    let subjects = auth_subjects(&acl, &link);
+    let reference_subjects = reference_auth_subjects(&acl, &link);
+    let keys = fleet_keys(32);
+    for flow in FLOWS {
+        let chain = chain(acl_context(&acl, subjects.clone(), flow));
+        let expected = keys
+            .iter()
+            .map(|key| {
+                let reference = ReferenceEntry::new(&acl, &reference_subjects, flow, key);
+                SHAPES.map(|shape| {
+                    reference_outcome(
+                        &acl,
+                        &reference_subjects,
+                        shape,
+                        flow,
+                        Some(key),
+                        Some(&reference),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let uses = (0..keys.len())
+            .cartesian_product(0..SHAPES.len())
+            .collect::<Vec<_>>();
+        let checked = SHAPES
+            .iter()
+            .filter_map(|shape| shape.permission(flow))
+            .unique()
+            .count();
+        assert_eq!(checked, 9);
+
+        for round in 0..ROUNDS {
+            // Each thread uses every permission of every key, so that the same permission is
+            // decided by several threads at once; then each thread uses its own share of the
+            // messages on every key, so that different permissions of the same entry are decided
+            // at once and a permission one thread decides is not decided by another later on.
+            for shared in [true, false] {
+                let entries = keys
+                    .iter()
+                    .map(|key| chain.compute_keyexpr_cache(key).unwrap())
+                    .collect::<Vec<_>>();
+                let barrier = Barrier::new(THREADS);
+                let before = decisions(&acl);
+                std::thread::scope(|scope| {
+                    for thread in 0..THREADS {
+                        let (chain, keys, entries, expected, barrier, uses) =
+                            (&chain, &keys, &entries, &expected, &barrier, &uses);
+                        scope.spawn(move || {
+                            let mut messages = messages();
+                            let uses = if shared {
+                                Rng::new(round * THREADS as u64 + thread as u64).shuffled(uses)
+                            } else {
+                                let own = |(_, index): &(usize, usize)| index % THREADS == thread;
+                                uses.iter().copied().filter(own).collect()
+                            };
+                            barrier.wait();
+                            for (key, index) in uses {
+                                let (shape, message) = &mut messages[index];
+                                assert_eq!(
+                                    intercept(
+                                        chain,
+                                        message,
+                                        Some(&keys[key]),
+                                        Some(&entries[key])
+                                    ),
+                                    expected[key][index],
+                                    "{shape:?} ({flow:?}) on {}",
+                                    keys[key]
+                                );
+                            }
+                        });
+                    }
+                });
+                // Each permission of each key was decided at least once, and at most once by
+                // each thread; the link has one subject.
+                let decided = decisions(&acl) - before;
+                assert!(
+                    (keys.len() * checked..=keys.len() * checked * THREADS).contains(&decided),
+                    "{decided} decisions in round {round} ({flow:?}, shared: {shared})"
+                );
+                // Every permission is kept: using all of them again decides nothing.
+                let before = decisions(&acl);
+                let mut messages = messages();
+                for (key, shape) in &uses {
+                    let (_, message) = &mut messages[*shape];
+                    intercept(&chain, message, Some(&keys[*key]), Some(&entries[*key]));
+                }
+                assert_eq!(
+                    decisions(&acl) - before,
+                    0,
+                    "permissions decided again after round {round} ({flow:?}, shared: {shared})"
+                );
+            }
+        }
+    }
+}
+
+/// Not a test: prints what the access control costs when a face is created for a link with one
+/// and with seven interfaces while 1000 keys are declared to it, and what the first messages cost
+/// afterwards. Run it optimised:
+/// `cargo test --release -p zenoh --lib -- --ignored --nocapture access_control_cost`.
+#[test]
+#[ignore = "measurement, to be run with --release"]
+fn access_control_cost_of_a_new_face_and_of_first_use() {
+    fn median(mut samples: Vec<Duration>) -> Duration {
+        samples.sort();
+        samples[samples.len() / 2]
+    }
+
+    const KEYS: usize = 1000;
+    const RUNS: usize = 21;
+    /// One message for each of the nine permissions.
+    const MEASURED: [Shape; 9] = [
+        Shape::Put,
+        Shape::Delete,
+        Shape::Query,
+        Shape::Reply,
+        Shape::DeclareSubscriber,
+        Shape::DeclareQueryable,
+        Shape::DeclareToken,
+        Shape::LivelinessQuery,
+        Shape::LivelinessSubscriber,
+    ];
+
+    let acl = acl_enforcer(FLEET_SHAPED_ACL);
+    let keys = fleet_keys(KEYS);
+    println!(
+        "entry: {} bytes inline + the key expression ({} bytes on average here) behind an Arc<str>",
+        std::mem::size_of::<Cache>(),
+        keys.iter().map(|key| key.len()).sum::<usize>() / KEYS
+    );
+    for interfaces in [&SEVEN_INTERFACES[..1], &SEVEN_INTERFACES[..]] {
+        let link = Link::uplink(interfaces);
+        let subjects = auth_subjects(&acl, &link);
+        let chains = FLOWS.map(|flow| chain(acl_context(&acl, subjects.clone(), flow)));
+
+        // What `FaceState::update_interceptors_caches` does for each key declared to the face.
+        let mut create = Vec::new();
+        let mut decided_at_creation = 0;
+        // What the first message that needs a permission then costs, and the next one.
+        let mut first_use = vec![Vec::new(); MEASURED.len()];
+        let mut second_use = vec![Vec::new(); MEASURED.len()];
+        for _ in 0..RUNS {
+            let before = decisions(&acl);
+            let start = Instant::now();
+            let entries = chains
+                .iter()
+                .map(|chain| {
+                    keys.iter()
+                        .map(|key| chain.compute_keyexpr_cache(key).unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            create.push(start.elapsed());
+            decided_at_creation = decisions(&acl) - before;
+
+            for (index, shape) in MEASURED.into_iter().enumerate() {
+                let mut message = shape.message();
+                for uses in [&mut first_use, &mut second_use] {
+                    let start = Instant::now();
+                    for (chain, entries) in chains.iter().zip(&entries) {
+                        for (key, entry) in keys.iter().zip(entries) {
+                            std::hint::black_box(intercept(
+                                chain,
+                                &mut message,
+                                Some(key),
+                                Some(entry),
+                            ));
+                        }
+                    }
+                    uses[index].push(start.elapsed());
+                }
+            }
+        }
+        println!(
+            "{} interface(s), {} subject(s), {KEYS} keys, both flows, median of {RUNS} runs:",
+            interfaces.len(),
+            subjects.len()
+        );
+        println!(
+            "  creating the entries: {:?} ({decided_at_creation} decisions)",
+            median(create)
+        );
+        let mut first_total = Duration::ZERO;
+        for (index, shape) in MEASURED.into_iter().enumerate() {
+            let (first, second) = (
+                median(first_use[index].clone()),
+                median(second_use[index].clone()),
+            );
+            first_total += first;
+            println!(
+                "  {shape:?}: first use {:?} per message, then {:?}",
+                first / (2 * KEYS as u32),
+                second / (2 * KEYS as u32)
+            );
+        }
+        println!("  first use of all nine permissions on every key: {first_total:?}");
+    }
+
+    // The memory of an entry, over enough of them to read it from the resident set.
+    #[cfg(target_os = "linux")]
+    {
+        fn resident_kb() -> usize {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find(|line| line.starts_with("VmRSS:"));
+            line.and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|kb| kb.parse().ok())
+                .unwrap()
+        }
+
+        const MANY: usize = 200_000;
+        let keys = fleet_keys(MANY);
+        let subjects = auth_subjects(&acl, &Link::uplink(&SEVEN_INTERFACES[..1]));
+        let chains = FLOWS.map(|flow| chain(acl_context(&acl, subjects.clone(), flow)));
+        let before = resident_kb();
+        let entries = chains
+            .iter()
+            .map(|chain| {
+                keys.iter()
+                    .map(|key| chain.compute_keyexpr_cache(key).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let after = resident_kb();
+        println!(
+            "resident memory per entry of one flow, the list of the chain around it included \
+             ({} entries, keys of {} bytes on average): {} bytes",
+            2 * MANY,
+            keys.iter().map(|key| key.len()).sum::<usize>() / MANY,
+            (after - before) * 1024 / (2 * MANY)
+        );
+        drop(entries);
     }
 }
