@@ -342,6 +342,12 @@ impl FaceState {
     }
 
     pub(crate) fn update_interceptors_caches(&self, res: &mut Arc<Resource>) {
+        // Callers create or keep the face's context in `res` first. Should one not, a missing
+        // cache is recomputed on use; a panic here would happen with the tables locked.
+        if !res.face_ctxs.contains_key(&self.id) {
+            zenoh_core::bug!("Interceptor caches updated without a context of the face");
+            return;
+        }
         if let Some(interceptor) = self.in_interceptors.as_ref().map(|itor| itor.load()) {
             if let Some(interceptor) = interceptor.as_ref() {
                 {
