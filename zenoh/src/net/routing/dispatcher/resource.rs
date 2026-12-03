@@ -189,6 +189,9 @@ pub(crate) struct FaceContext {
     pub(crate) face: Arc<FaceState>,
     pub(crate) local_expr_id: Option<ExprId>,
     pub(crate) remote_expr_id: Option<ExprId>,
+    /// How many ids of the face map this resource besides `remote_expr_id`: the protocol lets a
+    /// face map one key expression under several ids.
+    pub(crate) other_remote_expr_ids: u16,
     pub(crate) subs: Option<SubscriberInfo>,
     pub(crate) qabl: Option<QueryableInfoType>,
     pub(crate) token: bool,
@@ -204,6 +207,7 @@ impl FaceContext {
             face,
             local_expr_id: None,
             remote_expr_id: None,
+            other_remote_expr_ids: 0,
             subs: None,
             qabl: None,
             token: false,
@@ -212,6 +216,20 @@ impl FaceContext {
             in_interceptor_cache: InterceptorCache::empty(),
             e_interceptor_cache: InterceptorCache::empty(),
         }
+    }
+
+    /// Whether the context records nothing for its face: no entity, no key expression id and no
+    /// finalized interest. Only the interceptors' caches, which are computed again on demand,
+    /// would be lost with it.
+    fn is_unused(&self) -> bool {
+        self.subs.is_none()
+            && self.qabl.is_none()
+            && !self.token
+            && self.local_expr_id.is_none()
+            && self.remote_expr_id.is_none()
+            && self.other_remote_expr_ids == 0
+            && !self.subscriber_interest_finalized
+            && !self.queryable_interest_finalized
     }
 }
 
@@ -613,6 +631,28 @@ impl Resource {
                     res.expr().to_string(),
                 ));
             }
+        }
+    }
+
+    /// Removes the context of `face` from `res` once it records nothing (see
+    /// [`FaceContext::is_unused`]), unless an interest sent to `face` on `res` may still mark it
+    /// finalized.
+    ///
+    /// A context holds its face, and once the face no longer refers to `res` (no entity, no
+    /// mapping, no interest) nothing would remove the context when the face closes: it would keep
+    /// the closed face for as long as other faces keep `res`.
+    pub(crate) fn remove_unused_face_ctx(res: &mut Arc<Resource>, face: &FaceState) {
+        let unused = res
+            .face_ctxs
+            .get(&face.id)
+            .is_some_and(|ctx| ctx.is_unused());
+        let interested = || {
+            face.local_interests
+                .values()
+                .any(|interest| interest.res.as_ref().is_some_and(|r| Arc::ptr_eq(r, res)))
+        };
+        if unused && !interested() {
+            get_mut_unchecked(res).face_ctxs.remove(&face.id);
         }
     }
 
@@ -1048,7 +1088,11 @@ pub(crate) fn register_expr(
                     .entry(face.id)
                     .or_insert_with(|| Arc::new(FaceContext::new(face.clone())));
 
-                get_mut_unchecked(ctx).remote_expr_id = Some(expr_id);
+                let ctx = get_mut_unchecked(ctx);
+                if ctx.remote_expr_id.is_some() {
+                    ctx.other_remote_expr_ids += 1;
+                }
+                ctx.remote_expr_id = Some(expr_id);
 
                 get_mut_unchecked(face)
                     .remote_mappings
@@ -1082,14 +1126,30 @@ pub(crate) fn unregister_expr(tables: &TablesLock, face: &mut Arc<FaceState>, ex
 
     match get_mut_unchecked(face).remote_mappings.remove(&expr_id) {
         Some(mut res) => {
+            // While another id of the face still maps `res`, the context keeps one of them: the
+            // face can still send with it, and the context must stay until its release.
+            let remaining_id = res
+                .face_ctxs
+                .get(&face.id)
+                .filter(|ctx| ctx.other_remote_expr_ids > 0)
+                .and_then(|ctx| {
+                    ctx.remote_expr_id.filter(|id| *id != expr_id).or_else(|| {
+                        face.remote_mappings
+                            .iter()
+                            .find_map(|(id, r)| Arc::ptr_eq(r, &res).then_some(*id))
+                    })
+                });
             if let Some(ctx) = get_mut_unchecked(&mut res).face_ctxs.get_mut(&face.id) {
-                get_mut_unchecked(ctx).remote_expr_id = None;
+                let ctx = get_mut_unchecked(ctx);
+                ctx.other_remote_expr_ids = ctx.other_remote_expr_ids.saturating_sub(1);
+                ctx.remote_expr_id = remaining_id;
             }
             hats[region].disable_data_routes(&mut res);
             hats[region].disable_query_routes(&mut res);
             // Routes cached on descendants may use this id with a suffix (e.g. `(id, "/c")`).
             Resource::disable_subtree_routes(&res);
             face.update_interceptors_caches(&mut res);
+            Resource::remove_unused_face_ctx(&mut res, face);
             Resource::clean(&mut res);
         }
         None => tracing::error!("{} Undeclare unknown resource!", face),

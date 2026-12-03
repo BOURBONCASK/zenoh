@@ -342,6 +342,12 @@ impl FaceState {
     }
 
     pub(crate) fn update_interceptors_caches(&self, res: &mut Arc<Resource>) {
+        // Callers create or keep the face's context in `res` first. Should one not, a missing
+        // cache is recomputed on use; a panic here would happen with the tables locked.
+        if !res.face_ctxs.contains_key(&self.id) {
+            zenoh_core::bug!("Interceptor caches updated without a context of the face");
+            return;
+        }
         if let Some(interceptor) = self.in_interceptors.as_ref().map(|itor| itor.load()) {
             if let Some(interceptor) = interceptor.as_ref() {
                 {
@@ -839,8 +845,12 @@ impl Primitives for Face {
                 }
                 get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
                 Resource::clean(&mut res);
-            } else if let [last_owner] = &mut *remaining {
-                last_owner.unpropagate_last_non_owned_subscriber(ctx.reborrow(), res.clone())
+            } else {
+                if let [last_owner] = &mut *remaining {
+                    last_owner.unpropagate_last_non_owned_subscriber(ctx.reborrow(), res.clone())
+                }
+                // Other faces keep `res`: the context must not keep the closed face with it.
+                get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
             }
         }
 
@@ -876,6 +886,9 @@ impl Primitives for Face {
                     }
                 }
             }
+            if !remaining.is_empty() {
+                get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
+            }
         }
 
         for mut res in removed_tokens {
@@ -890,8 +903,11 @@ impl Primitives for Face {
                 }
                 get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
                 Resource::clean(&mut res);
-            } else if let [last_owner] = &mut *remaining {
-                last_owner.unpropagate_last_non_owned_token(ctx.reborrow(), res.clone())
+            } else {
+                if let [last_owner] = &mut *remaining {
+                    last_owner.unpropagate_last_non_owned_token(ctx.reborrow(), res.clone())
+                }
+                get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
             }
         }
 
@@ -909,6 +925,7 @@ impl Primitives for Face {
 
         for interest in get_mut_unchecked(ctx.src_face).local_interests.values_mut() {
             if let Some(mut res) = interest.res.take() {
+                get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
                 Resource::clean(&mut res);
             }
         }

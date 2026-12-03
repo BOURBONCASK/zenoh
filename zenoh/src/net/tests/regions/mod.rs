@@ -23,6 +23,7 @@
 //! face.
 
 mod adminspace;
+mod closed_face;
 mod declaration_scope;
 mod declare;
 mod expr_id;
@@ -802,6 +803,7 @@ pub(crate) struct HarnessBuilder {
     start_adminspace: bool,
     manual_tree_computation: bool,
     gateway: Option<String>,
+    config: Vec<(String, String)>,
 }
 
 impl HarnessBuilder {
@@ -814,6 +816,7 @@ impl HarnessBuilder {
             start_adminspace: false,
             manual_tree_computation: false,
             gateway: None,
+            config: Vec::new(),
         }
     }
 
@@ -824,6 +827,12 @@ impl HarnessBuilder {
     /// `gateway.south[id]`. Only meaningful when [`start_runtime`](Self::start_runtime) is `true`.
     pub(crate) fn gateway(mut self, gateway: &str) -> Self {
         self.gateway = Some(gateway.to_string());
+        self
+    }
+
+    /// Set `key` of the gateway's configuration to the JSON5 `value`.
+    pub(crate) fn config(mut self, key: &str, value: &str) -> Self {
+        self.config.push((key.to_string(), value.to_string()));
         self
     }
 
@@ -888,6 +897,9 @@ impl HarnessBuilder {
                 config.set_id(Some(zid)).unwrap();
             }
             config.set_mode(Some(self.mode)).unwrap();
+            for (key, value) in &self.config {
+                config.insert_json5(key, value).unwrap();
+            }
 
             // NOTE(regions): these lines attempt to remove all side-effects of creating a runtime.
             config.listen.endpoints.set(vec![]).unwrap();
@@ -923,6 +935,9 @@ impl HarnessBuilder {
                 config.set_id(Some(zid)).unwrap();
             }
             config.set_mode(Some(self.mode)).unwrap();
+            for (key, value) in &self.config {
+                config.insert_json5(key, value).unwrap();
+            }
             let gateway = GatewayBuilder::new(&config)
                 .subregions(self.subregions)
                 .disable_async_tree_computation(true)

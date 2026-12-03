@@ -186,6 +186,7 @@ impl HatInterestTrait for Hat {
             .next()
             .map(get_mut_unchecked)
         {
+            let mut removed = vec![];
             dst_face.local_interests.retain(|id, local_interest| {
                 if local_interest == remote_interest {
                     dst_face.primitives.send_interest(RoutingContext::with_expr(
@@ -207,10 +208,14 @@ impl HatInterestTrait for Hat {
                             .unwrap_or_default(),
                     ));
                     local_interest.unset_finalized();
+                    removed.extend(local_interest.res.clone());
                     return false;
                 }
                 true
             });
+            for mut res in removed {
+                Resource::remove_unused_face_ctx(&mut res, dst_face);
+            }
         }
     }
 
