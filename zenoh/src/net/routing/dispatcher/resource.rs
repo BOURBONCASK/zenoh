@@ -213,6 +213,19 @@ impl FaceContext {
             e_interceptor_cache: InterceptorCache::empty(),
         }
     }
+
+    /// Whether the context records nothing for its face: no entity, no key expression id and no
+    /// finalized interest. Only the interceptors' caches, which are computed again on demand,
+    /// would be lost with it.
+    fn is_unused(&self) -> bool {
+        self.subs.is_none()
+            && self.qabl.is_none()
+            && !self.token
+            && self.local_expr_id.is_none()
+            && self.remote_expr_id.is_none()
+            && !self.subscriber_interest_finalized
+            && !self.queryable_interest_finalized
+    }
 }
 
 /// Global version number for route computation.
@@ -613,6 +626,28 @@ impl Resource {
                     res.expr().to_string(),
                 ));
             }
+        }
+    }
+
+    /// Removes the context of `face` from `res` once it records nothing (see
+    /// [`FaceContext::is_unused`]), unless an interest sent to `face` on `res` may still mark it
+    /// finalized.
+    ///
+    /// A context holds its face, and once the face no longer refers to `res` (no entity, no
+    /// mapping, no interest) nothing would remove the context when the face closes: it would keep
+    /// the closed face for as long as other faces keep `res`.
+    pub(crate) fn remove_unused_face_ctx(res: &mut Arc<Resource>, face: &FaceState) {
+        let unused = res
+            .face_ctxs
+            .get(&face.id)
+            .is_some_and(|ctx| ctx.is_unused());
+        let interested = || {
+            face.local_interests
+                .values()
+                .any(|interest| interest.res.as_ref().is_some_and(|r| Arc::ptr_eq(r, res)))
+        };
+        if unused && !interested() {
+            get_mut_unchecked(res).face_ctxs.remove(&face.id);
         }
     }
 
@@ -1090,6 +1125,7 @@ pub(crate) fn unregister_expr(tables: &TablesLock, face: &mut Arc<FaceState>, ex
             // Routes cached on descendants may use this id with a suffix (e.g. `(id, "/c")`).
             Resource::disable_subtree_routes(&res);
             face.update_interceptors_caches(&mut res);
+            Resource::remove_unused_face_ctx(&mut res, face);
             Resource::clean(&mut res);
         }
         None => tracing::error!("{} Undeclare unknown resource!", face),
