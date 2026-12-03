@@ -28,8 +28,7 @@
 //! session that expires, a neighbour that is lost, a router that leaves the mesh) rather than
 //! by an undeclaration, at a gateway that also holds its own copy in the region of that router.
 //!
-//! The arrays are `[queryable, subscriber, token]`. Queryables are not taken back yet, see
-//! [`NOT_TAKEN_BACK`].
+//! The arrays are `[queryable, subscriber, token]`.
 
 use zenoh_config::ZenohId;
 use zenoh_protocol::{
@@ -44,17 +43,6 @@ use super::{
 };
 
 const SOUTH: Region = Region::default_south(WhatAmI::Router);
-
-/// What stays, for now, of the copies that a gateway must take back when a region loses its
-/// last owner with a router: the queryable.
-///
-/// A router without the fix of the list of queryables (see
-/// [`test_gateway_copy_is_replayed_after_the_other_owner_undeclared`]) no longer announces its
-/// own queryable to the gateways it joins once the copy it was given is taken back from it by an
-/// undeclaration (see [`test_router_joins_a_gateway_after_its_copies_were_taken_back`]). So
-/// queryables are left as they were until the routers of the regions concerned have that fix,
-/// see [`test_queryable_copies_are_not_taken_back_yet`].
-const NOT_TAKEN_BACK: [bool; 3] = [true, false, false];
 
 fn gateway() -> Harness {
     HarnessBuilder::new()
@@ -257,12 +245,12 @@ fn test_router_back_on_another_gateway_before_its_old_session_expires() {
     settle([&mut g1_g2, &mut g2_r2]);
     assert_eq!(
         kst_from(&g2, &[g1.zid()]),
-        NOT_TAKEN_BACK,
+        [false; 3],
         "G1 must take back what it announced for a router it no longer has"
     );
     assert_eq!(
         kst_from(&r2, &gateways),
-        NOT_TAKEN_BACK,
+        [false; 3],
         "R must not keep its own entities as entities of the gateway"
     );
     assert_eq!(knows_kst(&g1), [true; 3], "G1 should know R's entities");
@@ -280,12 +268,12 @@ fn test_router_back_on_another_gateway_before_its_old_session_expires() {
     settle([&mut g1_g2]);
     assert_eq!(
         knows_kst(&g1),
-        NOT_TAKEN_BACK,
+        [false; 3],
         "G1 keeps entities with no owner"
     );
     assert_eq!(
         knows_kst(&g2),
-        NOT_TAKEN_BACK,
+        [false; 3],
         "G2 keeps entities with no owner"
     );
 
@@ -297,53 +285,10 @@ fn test_router_back_on_another_gateway_before_its_old_session_expires() {
     settle([&mut g1_g2, &mut g1_r3]);
     assert_eq!(
         kst_from(&r3, &gateways),
-        NOT_TAKEN_BACK,
+        [false; 3],
         "a region must not get the entities only it owns"
     );
     assert_eq!(knows_kst(&g2), [true; 3], "G2 should know R's entities");
-}
-
-/// The case of [`test_router_back_on_another_gateway_before_its_old_session_expires`], for
-/// what is not taken back yet (see [`NOT_TAKEN_BACK`]): when G1 drops the old session, G2 takes
-/// its copies of the subscriber and of the token back from R, and sends R no undeclaration of a
-/// queryable. The queryable of R is reached from each gateway, as before.
-#[test]
-fn test_queryable_copies_are_not_taken_back_yet() {
-    try_init_tracing_subscriber();
-
-    let g1 = gateway();
-    let g2 = gateway();
-    let mut g1_g2 = connect_north(&g1, &g2);
-
-    let r = router();
-    let mut g1_r = connect_south(&g1, &r);
-    let session = r.new_session();
-    declare_kst(&session);
-    settle([&mut g1_g2, &mut g1_r]);
-
-    let r2 = restarted(&r);
-    let mut g2_r2 = connect_south(&g2, &r2);
-    let session2 = r2.new_session();
-    declare_kst(&session2);
-    settle([&mut g1_g2, &mut g2_r2]);
-
-    expire(&g1_r);
-    settle([&mut g1_g2, &mut g2_r2]);
-    // What G2 sent R.
-    let sent = g2_r2.a2b.recorder();
-    assert_eq!(sent.undeclared_subscribers().len(), 1);
-    assert_eq!(sent.undeclared_tokens().len(), 1);
-    assert_eq!(
-        sent.undeclared_queryables().len(),
-        0,
-        "a router must not be sent the undeclaration of a queryable yet"
-    );
-
-    for (n, gateway) in [&g1, &g2].into_iter().enumerate() {
-        gateway.new_session().query(n as u32, "k");
-        settle([&mut g1_g2, &mut g2_r2]);
-        assert_eq!(session2.recorder().requests().len(), n + 1);
-    }
 }
 
 /// Control: R leaves G1 (its session is closed) before it joins G2. R never gets its own
@@ -405,12 +350,12 @@ fn test_router_leaves_a_gateway_that_holds_a_copy_for_its_region() {
     settle([&mut g1_g2, &mut g2_r2]);
     assert_eq!(
         kst_from(&g2, &[g1.zid()]),
-        NOT_TAKEN_BACK,
+        [false; 3],
         "G1 must take back what it announced for a router it no longer has"
     );
     assert_eq!(
         kst_from(&r2, &gateways),
-        NOT_TAKEN_BACK,
+        [false; 3],
         "G2 must take back its copy of the entities of a router that left"
     );
 
@@ -452,12 +397,12 @@ fn test_gateway_loses_the_neighbour_that_owned_the_other_entity() {
     settle([&mut g1_r, &mut g2_r2]);
     assert_eq!(
         kst_from(&r, &gateways),
-        NOT_TAKEN_BACK,
+        [false; 3],
         "G1 must take back its copy of the entities of a neighbour it lost"
     );
     assert_eq!(
         kst_from(&r2, &gateways),
-        NOT_TAKEN_BACK,
+        [false; 3],
         "G2 must take back its copy of the entities of a neighbour it lost"
     );
 }
@@ -499,7 +444,7 @@ fn test_gateway_learns_by_link_state_that_the_other_owner_left() {
     );
     assert_eq!(
         kst_from(&r, &[g.zid()]),
-        NOT_TAKEN_BACK,
+        [false; 3],
         "G must take back its copy of the entities of a router that left the mesh"
     );
     assert_eq!(
@@ -546,7 +491,7 @@ fn test_router_joins_a_gateway_after_its_copies_were_taken_back() {
     settle([&mut g1_g2, &mut g2_g3, &mut g2_r2]);
     assert_eq!(
         kst_from(&r2, &gateways),
-        NOT_TAKEN_BACK,
+        [false; 3],
         "R must not keep its own entities as entities of the gateway"
     );
 
@@ -554,7 +499,7 @@ fn test_router_joins_a_gateway_after_its_copies_were_taken_back() {
     settle([&mut g1_g2, &mut g2_g3]);
     assert_eq!(
         knows_kst(&g3),
-        NOT_TAKEN_BACK,
+        [false; 3],
         "G3 keeps entities with no owner"
     );
 
@@ -568,7 +513,7 @@ fn test_router_joins_a_gateway_after_its_copies_were_taken_back() {
     assert_eq!(knows_kst(&g1), [true; 3], "G1 should know R's entities");
     assert_eq!(
         kst_from(&r2, &gateways),
-        NOT_TAKEN_BACK,
+        [false; 3],
         "a region must not get the entities only it owns"
     );
 
@@ -587,10 +532,8 @@ fn test_router_joins_a_gateway_after_its_copies_were_taken_back() {
 // list when it is sent the undeclaration of the last queryable of another router on it,
 // although its own queryable is still on the resource: the routers that join it later are not
 // sent that queryable. That is harmless for as long as no router is sent the undeclaration of
-// a copy on a resource it owns, and the tests below show what happens when one is, and that
-// a gateway that does not take queryables back yet (see `NOT_TAKEN_BACK`) sends none when a
-// region loses its last owner with a router. The routers built by `old_gateway` and
-// `old_router` differ from the others in that list only.
+// a copy on a resource it owns, and the tests below show what happens when one is. The
+// routers built by `old_gateway` and `old_router` differ from the others in that list only.
 
 /// A gateway without the fix of the list of queryables.
 fn old_gateway() -> Harness {
@@ -727,8 +670,8 @@ fn test_gateway_with_the_list_fix_next_to_a_router_without_it() {
 /// ```
 ///
 /// A session of N and a session of R each have a queryable on `k`, so R holds X's copy. X
-/// loses N, and would take its copy back from R (not yet, see [`NOT_TAKEN_BACK`]). Then X is
-/// replaced by a new gateway (it restarts), which queries `k`, as X did before.
+/// loses N, and takes its copy back from R. Then X is replaced by a new gateway (it restarts),
+/// which queries `k`, as X did before.
 ///
 /// Returns the number of undeclarations of a queryable that X sent R, and the number of
 /// queries that R's queryable got, of two.
@@ -758,23 +701,22 @@ fn queries_after_the_gateway_lost_the_other_owner(r: &Harness) -> (usize, usize)
     (undeclared, session.recorder().requests().len())
 }
 
-/// A gateway that took its copy of a queryable back from a region of routers would need the
-/// routers of that region to have the fix of the list: one that has not would no longer be
-/// found by the gateways that join it afterwards. Queryables are not taken back yet (see
-/// [`NOT_TAKEN_BACK`]): the gateway sends no undeclaration, and the router is found with and
-/// without the fix.
+/// A gateway that takes its copy of a queryable back from a region of routers needs the
+/// routers of that region to have the fix of the list: one that has not is no longer found by
+/// the gateways that join it afterwards. On a device with two routers, this is the outer
+/// router with this change and the inner one without.
 #[test]
-fn test_gateway_takes_no_copy_back_from_a_router_without_the_list_fix_yet() {
+fn test_gateway_takes_a_copy_back_from_a_router_without_the_list_fix() {
     try_init_tracing_subscriber();
 
     assert_eq!(
         queries_after_the_gateway_lost_the_other_owner(&router()),
-        (0, 2)
+        (1, 2)
     );
     assert_eq!(
         queries_after_the_gateway_lost_the_other_owner(&old_router()),
-        (0, 2),
-        "a router must not be sent the undeclaration of a queryable yet"
+        (1, 1),
+        "a router without the fix is expected to lose its queryable here"
     );
 }
 
@@ -786,9 +728,9 @@ fn test_gateway_takes_no_copy_back_from_a_router_without_the_list_fix_yet() {
 ///     R        router of the south subregion of X
 /// ```
 ///
-/// A session of C and a session of R each have a queryable on `k`. R leaves X, and X would
-/// take back from C the copy it gave it for R (not yet, see [`NOT_TAKEN_BACK`]). Then another
-/// router joins the south subregion of C and queries `k`.
+/// A session of C and a session of R each have a queryable on `k`. R leaves X, and X takes
+/// back from C the copy it gave it for R. Then another router joins the south subregion of C
+/// and queries `k`.
 ///
 /// Returns the number of undeclarations of a queryable that X sent C, and the number of
 /// queries that the queryable of C's session got.
@@ -815,18 +757,17 @@ fn queries_after_a_router_below_left(c: &Harness) -> (usize, usize) {
     (undeclared, local.recorder().requests().len())
 }
 
-/// The same towards the north: a gateway that lost the routers of its south subregion would
-/// take back the copy it gave the gateway above, which, with a queryable of its own on the
-/// resource and without the fix of the list, would no longer send it to the routers that join
-/// it. Not yet (see [`NOT_TAKEN_BACK`]): no undeclaration is sent.
+/// The same towards the north: a gateway that lost the routers of its south subregion takes
+/// back the copy it gave the gateway above. If that gateway has a queryable of its own on the
+/// resource and not the fix of the list, the routers that join it afterwards are not sent it.
 #[test]
-fn test_gateway_takes_no_copy_back_from_a_gateway_without_the_list_fix_yet() {
+fn test_gateway_takes_a_copy_back_from_a_gateway_without_the_list_fix() {
     try_init_tracing_subscriber();
 
-    assert_eq!(queries_after_a_router_below_left(&gateway()), (0, 1));
+    assert_eq!(queries_after_a_router_below_left(&gateway()), (1, 1));
     assert_eq!(
         queries_after_a_router_below_left(&old_gateway()),
-        (0, 1),
-        "a gateway must not be sent the undeclaration of a queryable yet"
+        (1, 0),
+        "a gateway without the fix is expected to lose its queryable here"
     );
 }
