@@ -127,6 +127,9 @@ async fn router_releases_sessions_closed_while_another_session_owns_their_keys()
     let _qabl = owner.declare_queryable(KEY).wait().unwrap();
     let _token = owner.liveliness().declare_token(KEY).wait().unwrap();
     assert_eq!(settled_transports_opened(&router, 1.0).await, 1.0);
+    // the short sessions must find the owner's entities in the router: without this, a router
+    // that handles the owner's declarations late lets every short session be the last owner
+    router_has_processed(&owner, router.zid()).await;
 
     for i in 0..SHORT_SESSIONS {
         let mode = if i % 2 == 0 {
