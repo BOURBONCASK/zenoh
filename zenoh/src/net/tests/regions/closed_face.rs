@@ -23,12 +23,13 @@ use std::sync::{Arc, Weak};
 
 use zenoh_core::zread;
 use zenoh_protocol::{
-    core::{ExprId, Region, WhatAmI, WireExpr},
+    core::{Bound, ExprId, Region, WhatAmI, WireExpr},
     network::{
         declare::queryable::ext::QueryableInfoType,
         interest::{InterestMode, InterestOptions},
-        Mapping,
+        response, Mapping, Response, ResponseFinal,
     },
+    zenoh::{put::Put, reply::Reply, ConsolidationMode, PushBody, ResponseBody},
 };
 
 use super::{try_init_tracing_subscriber, FaceDef, Harness, HarnessBuilder, MockFace};
@@ -270,6 +271,131 @@ fn key_mapped_under_two_ids_keeps_its_context_until_both_are_released(
     assert_eq!(owner.recorder().pushes().len(), 1);
     assert_released(&router, KEY, &closed);
     assert_eq!(contexts(&router, KEY), Some(vec![owner.face.state.id]));
+}
+
+/// The finalization flags of an interest sent to an open face live in the face's context in the
+/// interest's resource. The context stays while the interest exists, pending (its flag is set when
+/// the face finalizes it) or finalized, and goes with the interest.
+#[test_case::test_matrix([WhatAmI::Client, WhatAmI::Peer])]
+fn interest_flags_survive_the_removal_of_entities_on_an_open_face(mode: WhatAmI) {
+    try_init_tracing_subscriber();
+    const WILD: &str = "shared/**";
+    let south = Region::default_south(WhatAmI::Client);
+    let gateway = HarnessBuilder::new().mode(mode).subregions([south]).build();
+    let north = gateway.new_face(FaceDef::default().remote_bound(Bound::South));
+    let north_id = north.face.state.id;
+    let session = gateway.new_face(FaceDef::default().mode(WhatAmI::Client).region(south));
+    let flags = || {
+        let tables = zread!(gateway.gateway.tables.tables);
+        let res = Resource::get_resource(tables.data._get_root(), WILD)?;
+        let ctx = res.face_ctxs.get(&north_id)?;
+        Some(ctx.subscriber_interest_finalized)
+    };
+
+    session.interest(
+        42,
+        InterestMode::CurrentFuture,
+        InterestOptions::SUBSCRIBERS,
+        WILD,
+    );
+    let interest_id = north
+        .recorder()
+        .interests()
+        .iter()
+        .rev()
+        .find(|i| i.wire_expr.is_some() && i.options.subscribers())
+        .expect("the interest is sent north")
+        .id;
+    north.declare_subscriber(Some(interest_id), 1, WILD);
+    north.undeclare_subscriber(1);
+    assert_eq!(
+        flags(),
+        Some(false),
+        "the pending interest must keep the context"
+    );
+
+    north.declare_final(interest_id);
+    assert_eq!(
+        flags(),
+        Some(true),
+        "the finalized flag is set in the kept context"
+    );
+
+    north.declare_subscriber(None, 2, WILD);
+    north.undeclare_subscriber(2);
+    assert_eq!(
+        flags(),
+        Some(true),
+        "the finalized interest must keep the context and its flag"
+    );
+
+    session.interest_wildcard(42, InterestMode::Final, InterestOptions::SUBSCRIBERS);
+    assert_eq!(
+        flags(),
+        None,
+        "once the interest is gone, the context records nothing"
+    );
+}
+
+/// A query in flight from a face whose context in the queried resource has been removed (it
+/// released the key's mapping that it sent the query with) is still answered.
+#[test]
+fn query_in_flight_is_answered_after_its_source_releases_the_key() {
+    try_init_tracing_subscriber();
+    let router = router_with_interceptors();
+    let owner = client(&router);
+    owner.declare_queryable(None, 1, KEY, QueryableInfoType::DEFAULT);
+    let short = client(&router);
+    let short_id = short.face.state.id;
+    short.declare_keyexpr(None, 7, KEY);
+    short.query(
+        1,
+        WireExpr {
+            scope: 7,
+            suffix: "".into(),
+            mapping: Mapping::Sender,
+        },
+    );
+    let rid = owner
+        .recorder()
+        .requests()
+        .first()
+        .expect("query routed")
+        .id;
+
+    short.undeclare_keyexpr(7);
+    assert_eq!(remote_expr_id(&router, KEY, short_id), None);
+
+    owner.face.send_response(&mut Response {
+        rid,
+        wire_expr: KEY.into(),
+        payload: ResponseBody::Reply(Reply {
+            consolidation: ConsolidationMode::None,
+            ext_unknown: vec![],
+            payload: PushBody::Put(Put::default()),
+        }),
+        ext_qos: response::ext::QoSType::DEFAULT,
+        ext_tstamp: None,
+        ext_respid: None,
+        ext_ts_stack: None,
+    });
+    owner.face.send_response_final(&mut ResponseFinal {
+        rid,
+        ext_qos: response::ext::QoSType::DEFAULT,
+        ext_tstamp: None,
+    });
+
+    let responses = short.recorder().responses();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        (
+            responses[0].wire_expr.scope,
+            responses[0].wire_expr.suffix.as_ref()
+        ),
+        (0, KEY)
+    );
+    assert_eq!(short.recorder().response_finals().len(), 1);
+    assert_released(&router, KEY, &close(short));
 }
 
 /// A face that closes as the last owner of a key releases the key, and itself (unchanged
