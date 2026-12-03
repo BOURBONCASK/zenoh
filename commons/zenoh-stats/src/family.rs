@@ -106,16 +106,24 @@ impl<S: StatsPath<M> + Clone + Hash + Eq, M: TransportMetric + Clone, C: MetricC
     }
 
     pub(crate) fn remove_transport(&self, transport: &TransportLabels) {
+        self.remove_transport_at(transport, Instant::now());
+    }
+
+    /// Marks `transport` closed at `now`, and drops the transports closed for longer than
+    /// [`GARBAGE_COLLECTION_DELAY`]: without that, a process whose metrics are never read would
+    /// keep every closed transport, since [`Self::collect`] is the only other place that drops
+    /// them.
+    fn remove_transport_at(&self, transport: &TransportLabels, now: Instant) {
         let inner = &mut *self.0.write().unwrap();
         if let Some(family_entry) = inner.transports.get_mut(transport) {
-            family_entry.disconnection = Some(Instant::now());
+            family_entry.disconnection = Some(now);
         }
+        inner.collect_garbage(now);
     }
 
     fn collect(&self) -> HashMap<S, (M::Collected, Vec<TransportCollected<M>>)> {
         let inner = self.0.read().unwrap();
         let now = Instant::now();
-        let needs_garbage_collection = |disconnection: Option<Instant>| matches!(disconnection, Some(instant) if now.duration_since(instant) > GARBAGE_COLLECTION_DELAY);
         let mut garbage_collection: bool = false;
         let mut results = inner
             .disconnected
@@ -124,7 +132,7 @@ impl<S: StatsPath<M> + Clone + Hash + Eq, M: TransportMetric + Clone, C: MetricC
             .collect::<HashMap<S, (M::Collected, Vec<TransportCollected<M>>)>>();
         for (transport, state) in inner.transports.iter() {
             let disconnected = state.disconnection.is_some();
-            garbage_collection |= needs_garbage_collection(state.disconnection);
+            garbage_collection |= needs_garbage_collection(state.disconnection, now);
             if disconnected && !COLLECT_DISCONNECTED.get() {
                 continue;
             }
@@ -163,24 +171,7 @@ impl<S: StatsPath<M> + Clone + Hash + Eq, M: TransportMetric + Clone, C: MetricC
         }
         drop(inner);
         if garbage_collection {
-            let inner = &mut *self.0.write().unwrap();
-            inner.transports.retain(|_, family| {
-                if needs_garbage_collection(family.disconnection) {
-                    for (labels, metric) in family
-                        .links
-                        .get_mut(&None)
-                        .into_iter()
-                        .flat_map(HashMap::drain)
-                    {
-                        let new_metric = || inner.constructor.new_metric();
-                        metric.drain_into(
-                            inner.disconnected.entry(labels).or_insert_with(new_metric),
-                        );
-                    }
-                    return false;
-                }
-                true
-            });
+            self.0.write().unwrap().collect_garbage(now);
         }
         results
     }
@@ -204,6 +195,37 @@ impl<S: StatsPath<M> + Clone + Hash + Eq, M: TransportMetric + Clone, C: MetricC
                 }
             }
         }
+    }
+}
+
+fn needs_garbage_collection(disconnection: Option<Instant>, now: Instant) -> bool {
+    matches!(disconnection, Some(instant) if now.duration_since(instant) > GARBAGE_COLLECTION_DELAY)
+}
+
+impl<S: Hash + Eq, M: TransportMetric, C: MetricConstructor<M>> TransportFamilyInner<S, M, C> {
+    /// Drops the transports closed for longer than [`GARBAGE_COLLECTION_DELAY`]; what they
+    /// counted is kept in `disconnected`.
+    fn collect_garbage(&mut self, now: Instant) {
+        let Self {
+            transports,
+            disconnected,
+            constructor,
+        } = self;
+        transports.retain(|_, family| {
+            if needs_garbage_collection(family.disconnection, now) {
+                for (labels, metric) in family
+                    .links
+                    .get_mut(&None)
+                    .into_iter()
+                    .flat_map(HashMap::drain)
+                {
+                    let new_metric = || constructor.new_metric();
+                    metric.drain_into(disconnected.entry(labels).or_insert_with(new_metric));
+                }
+                return false;
+            }
+            true
+        });
     }
 }
 
@@ -327,5 +349,121 @@ impl<
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use prometheus_client::metrics::counter::Counter;
+
+    use super::{TransportFamily, GARBAGE_COLLECTION_DELAY};
+    use crate::labels::{BytesLabels, TransportLabels};
+
+    fn transport(i: usize) -> TransportLabels {
+        TransportLabels {
+            remote_zid: None,
+            remote_whatami: None,
+            remote_group: Some(format!("transport-{i}")),
+            remote_cn: None,
+        }
+    }
+
+    fn labels() -> BytesLabels {
+        BytesLabels {
+            protocol: "tcp".into(),
+        }
+    }
+
+    fn open(family: &TransportFamily<BytesLabels, Counter>, i: usize, count: u64) {
+        family
+            .get_or_create_owned(&transport(i), None, &labels())
+            .inc_by(count);
+    }
+
+    fn retained(family: &TransportFamily<BytesLabels, Counter>) -> usize {
+        family.0.read().unwrap().transports.len()
+    }
+
+    fn disconnected_total(family: &TransportFamily<BytesLabels, Counter>) -> u64 {
+        family
+            .0
+            .read()
+            .unwrap()
+            .disconnected
+            .values()
+            .map(Counter::get)
+            .sum()
+    }
+
+    const PAST_DELAY: Duration = GARBAGE_COLLECTION_DELAY.saturating_add(Duration::from_secs(1));
+
+    /// A transport closed for longer than the delay is dropped when another transport closes,
+    /// although the metrics are never read; what it counted is kept.
+    #[test]
+    fn closed_transport_is_dropped_without_a_metrics_read() {
+        let family = TransportFamily::<BytesLabels, Counter>::default();
+        let start = Instant::now();
+        open(&family, 0, 5);
+        family.remove_transport_at(&transport(0), start);
+        open(&family, 1, 7);
+
+        family.remove_transport_at(&transport(1), start + PAST_DELAY);
+
+        let inner = family.0.read().unwrap();
+        assert!(!inner.transports.contains_key(&transport(0)));
+        assert!(inner.transports.contains_key(&transport(1)));
+        drop(inner);
+        assert_eq!(disconnected_total(&family), 5);
+    }
+
+    /// A transport closed less than the delay ago stays readable, as before.
+    #[test]
+    fn recently_closed_transport_is_kept() {
+        let family = TransportFamily::<BytesLabels, Counter>::default();
+        let start = Instant::now();
+        open(&family, 0, 5);
+        family.remove_transport_at(&transport(0), start);
+        open(&family, 1, 7);
+
+        family.remove_transport_at(&transport(1), start + GARBAGE_COLLECTION_DELAY / 2);
+
+        assert_eq!(retained(&family), 2);
+        assert_eq!(disconnected_total(&family), 0);
+    }
+
+    /// Many short transports, one closing every second, the metrics never read: the family keeps
+    /// only those closed within the delay, and loses none of the counts.
+    #[test]
+    fn closed_transports_do_not_accumulate_without_metrics_reads() {
+        const TRANSPORTS: usize = 2_000;
+        let family = TransportFamily::<BytesLabels, Counter>::default();
+        let start = Instant::now();
+        for i in 0..TRANSPORTS {
+            open(&family, i, 1);
+            family.remove_transport_at(&transport(i), start + Duration::from_secs(i as u64));
+        }
+
+        let bound = PAST_DELAY.as_secs() as usize + 1;
+        assert!(
+            retained(&family) <= bound,
+            "{} closed transports retained, at most {bound} expected",
+            retained(&family)
+        );
+        let retained_count: u64 = family
+            .0
+            .read()
+            .unwrap()
+            .transports
+            .values()
+            .flat_map(|t| t.links.values())
+            .flat_map(|m| m.values())
+            .map(Counter::get)
+            .sum();
+        assert_eq!(
+            disconnected_total(&family) + retained_count,
+            TRANSPORTS as u64
+        );
     }
 }
