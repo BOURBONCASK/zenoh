@@ -579,3 +579,254 @@ fn test_router_joins_a_gateway_after_its_copies_were_taken_back() {
     assert_eq!(session2.recorder().pushes().len(), 1);
     assert_eq!(session2.recorder().requests().len(), 1);
 }
+
+// Routers of an earlier build next to routers of this one.
+//
+// A router without the fix of the list of queryables (see
+// `test_gateway_copy_is_replayed_after_the_other_owner_undeclared`) drops a resource from its
+// list when it is sent the undeclaration of the last queryable of another router on it,
+// although its own queryable is still on the resource: the routers that join it later are not
+// sent that queryable. That is harmless for as long as no router is sent the undeclaration of
+// a copy on a resource it owns, and the tests below show what happens when one is, and that
+// a gateway that does not take queryables back yet (see `NOT_TAKEN_BACK`) sends none when a
+// region loses its last owner with a router. The routers built by `old_gateway` and
+// `old_router` differ from the others in that list only.
+
+/// A gateway without the fix of the list of queryables.
+fn old_gateway() -> Harness {
+    HarnessBuilder::new()
+        .mode(WhatAmI::Router)
+        .subregions([SOUTH, Region::Local])
+        .without_queryable_list_fix(true)
+        .build()
+}
+
+/// A router without the fix of the list of queryables.
+fn old_router() -> Harness {
+    HarnessBuilder::new()
+        .mode(WhatAmI::Router)
+        .subregions([Region::Local])
+        .without_queryable_list_fix(true)
+        .build()
+}
+
+fn declare_k(session: &MockFace) {
+    session.declare_queryable(None, 1, "k", QueryableInfoType::DEFAULT);
+}
+
+/// A session of the gateway G and a session of R, in the south subregion of G, each have a
+/// queryable on `k`, so R holds G's copy. The session of G undeclares, and G takes its copy
+/// back from R. Then R joins a second gateway, which queries `k`.
+///
+/// Returns the number of queries that R's queryable got.
+fn queries_after_a_copy_was_undeclared(r: &Harness) -> usize {
+    let g = gateway();
+    let mut g_r = connect_south(&g, r);
+    let local = g.new_session();
+    let session = r.new_session();
+    declare_k(&local);
+    declare_k(&session);
+    settle([&mut g_r]);
+    assert!(kst_from(r, &[g.zid()])[0], "R should hold G's copy");
+
+    local.undeclare_queryable(1);
+    settle([&mut g_r]);
+    assert!(!kst_from(r, &[g.zid()])[0], "G should take its copy back");
+
+    let g2 = gateway();
+    let mut g2_r = connect_south(&g2, r);
+    settle([&mut g_r, &mut g2_r]);
+    g2.new_session().query(1, "k");
+    settle([&mut g_r, &mut g2_r]);
+    session.recorder().requests().len()
+}
+
+/// What every case below comes down to: a router that is sent the undeclaration of a copy on
+/// a resource it owns. With the fix it goes on announcing its queryable to the gateways it
+/// joins; without it, it does not. No gateway of this test runs a different build: this
+/// happens between routers of the earlier build too.
+#[test]
+fn test_router_announces_its_queryable_after_a_copy_on_it_was_undeclared() {
+    try_init_tracing_subscriber();
+
+    assert_eq!(queries_after_a_copy_was_undeclared(&router()), 1);
+    assert_eq!(
+        queries_after_a_copy_was_undeclared(&old_router()),
+        0,
+        "a router without the fix is expected to lose its queryable here"
+    );
+}
+
+/// A session of the gateway G and a session of R1, in its south subregion, each have a
+/// queryable on `k`. R1 undeclares its own: G's copy stays, and a gateway with the fix of
+/// the list still sends it to a router that joins later. R2, which has a queryable on `k` as
+/// well, joins. The session of G undeclares, and G takes its copy back from R2. Then R2 joins
+/// a second gateway, which queries `k`.
+///
+/// Returns whether R2 was sent G's copy, and the number of queries that R2's queryable got.
+fn queries_after_a_replayed_copy_was_undeclared(g: &Harness, r2: &Harness) -> (bool, usize) {
+    let r1 = router();
+    let mut g_r1 = connect_south(g, &r1);
+    let local = g.new_session();
+    let session1 = r1.new_session();
+    declare_k(&local);
+    declare_k(&session1);
+    settle([&mut g_r1]);
+    session1.undeclare_queryable(1);
+    settle([&mut g_r1]);
+
+    let session2 = r2.new_session();
+    declare_k(&session2);
+    let mut g_r2 = connect_south(g, r2);
+    settle([&mut g_r1, &mut g_r2]);
+    let copy = kst_from(r2, &[g.zid()])[0];
+
+    local.undeclare_queryable(1);
+    settle([&mut g_r1, &mut g_r2]);
+
+    let g2 = gateway();
+    let mut g2_r2 = connect_south(&g2, r2);
+    settle([&mut g_r1, &mut g_r2, &mut g2_r2]);
+    g2.new_session().query(1, "k");
+    settle([&mut g_r1, &mut g_r2, &mut g2_r2]);
+    (copy, session2.recorder().requests().len())
+}
+
+/// The fix of the list makes a gateway send its copy to a router in one more case than
+/// before: after the other queryable of that region was undeclared. For a router without the
+/// fix that has a queryable on the same resource, this is one more copy that can be taken
+/// back from it. So the first routers that get the fix do not make such a router safe, and a
+/// resource with a queryable on both sides of a gateway stays exposed until both sides have
+/// the fix.
+#[test]
+fn test_gateway_with_the_list_fix_next_to_a_router_without_it() {
+    try_init_tracing_subscriber();
+
+    assert_eq!(
+        queries_after_a_replayed_copy_was_undeclared(&gateway(), &router()),
+        (true, 1)
+    );
+    assert_eq!(
+        queries_after_a_replayed_copy_was_undeclared(&old_gateway(), &old_router()),
+        (false, 1),
+        "without the fix the gateway does not send its copy in this case"
+    );
+    assert_eq!(
+        queries_after_a_replayed_copy_was_undeclared(&gateway(), &old_router()),
+        (true, 0),
+        "a router without the fix is expected to lose its queryable here"
+    );
+}
+
+/// ```text
+///     N        router of the north region of X
+///     |
+///     X        gateway
+///     |
+///     R        router of the south subregion of X
+/// ```
+///
+/// A session of N and a session of R each have a queryable on `k`, so R holds X's copy. X
+/// loses N, and would take its copy back from R (not yet, see [`NOT_TAKEN_BACK`]). Then X is
+/// replaced by a new gateway (it restarts), which queries `k`, as X did before.
+///
+/// Returns the number of undeclarations of a queryable that X sent R, and the number of
+/// queries that R's queryable got, of two.
+fn queries_after_the_gateway_lost_the_other_owner(r: &Harness) -> (usize, usize) {
+    let x = gateway();
+    let n = router();
+    let mut x_n = connect_north(&x, &n);
+    let mut x_r = connect_south(&x, r);
+    let session = r.new_session();
+    let north_session = n.new_session();
+    declare_k(&session);
+    declare_k(&north_session);
+    settle([&mut x_n, &mut x_r]);
+
+    x_n.disconnect();
+    settle([&mut x_r]);
+    let undeclared = x_r.a2b.recorder().undeclared_queryables().len();
+    x.new_session().query(1, "k");
+    settle([&mut x_r]);
+
+    x_r.disconnect();
+    let x2 = gateway();
+    let mut x2_r = connect_south(&x2, r);
+    settle([&mut x2_r]);
+    x2.new_session().query(1, "k");
+    settle([&mut x2_r]);
+    (undeclared, session.recorder().requests().len())
+}
+
+/// A gateway that took its copy of a queryable back from a region of routers would need the
+/// routers of that region to have the fix of the list: one that has not would no longer be
+/// found by the gateways that join it afterwards. Queryables are not taken back yet (see
+/// [`NOT_TAKEN_BACK`]): the gateway sends no undeclaration, and the router is found with and
+/// without the fix.
+#[test]
+fn test_gateway_takes_no_copy_back_from_a_router_without_the_list_fix_yet() {
+    try_init_tracing_subscriber();
+
+    assert_eq!(
+        queries_after_the_gateway_lost_the_other_owner(&router()),
+        (0, 2)
+    );
+    assert_eq!(
+        queries_after_the_gateway_lost_the_other_owner(&old_router()),
+        (0, 2),
+        "a router must not be sent the undeclaration of a queryable yet"
+    );
+}
+
+/// ```text
+///     C        gateway
+///     |
+///     X        gateway, in the south subregion of C
+///     |
+///     R        router of the south subregion of X
+/// ```
+///
+/// A session of C and a session of R each have a queryable on `k`. R leaves X, and X would
+/// take back from C the copy it gave it for R (not yet, see [`NOT_TAKEN_BACK`]). Then another
+/// router joins the south subregion of C and queries `k`.
+///
+/// Returns the number of undeclarations of a queryable that X sent C, and the number of
+/// queries that the queryable of C's session got.
+fn queries_after_a_router_below_left(c: &Harness) -> (usize, usize) {
+    let x = gateway();
+    let r = router();
+    let mut c_x = connect_south(c, &x);
+    let mut x_r = connect_south(&x, &r);
+    let local = c.new_session();
+    let session = r.new_session();
+    declare_k(&local);
+    declare_k(&session);
+    settle([&mut c_x, &mut x_r]);
+
+    x_r.disconnect();
+    settle([&mut c_x]);
+    let undeclared = c_x.b2a.recorder().undeclared_queryables().len();
+
+    let r2 = router();
+    let mut c_r2 = connect_south(c, &r2);
+    settle([&mut c_x, &mut c_r2]);
+    r2.new_session().query(1, "k");
+    settle([&mut c_x, &mut c_r2]);
+    (undeclared, local.recorder().requests().len())
+}
+
+/// The same towards the north: a gateway that lost the routers of its south subregion would
+/// take back the copy it gave the gateway above, which, with a queryable of its own on the
+/// resource and without the fix of the list, would no longer send it to the routers that join
+/// it. Not yet (see [`NOT_TAKEN_BACK`]): no undeclaration is sent.
+#[test]
+fn test_gateway_takes_no_copy_back_from_a_gateway_without_the_list_fix_yet() {
+    try_init_tracing_subscriber();
+
+    assert_eq!(queries_after_a_router_below_left(&gateway()), (0, 1));
+    assert_eq!(
+        queries_after_a_router_below_left(&old_gateway()),
+        (0, 1),
+        "a gateway must not be sent the undeclaration of a queryable yet"
+    );
+}

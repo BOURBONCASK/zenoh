@@ -139,6 +139,10 @@ pub(crate) struct Hat {
     /// [`Hat::compute_trees_now`] itself.
     #[cfg(test)]
     manual_tree_computation: bool,
+    /// Tests only: list queryables as a router did before the fix in `unregister_queryable`,
+    /// to test a router of an earlier build next to routers of this one.
+    #[cfg(test)]
+    without_queryable_list_fix: bool,
 }
 
 /// The scoped faces that are a transit next hop towards a router outside of their scope, see
@@ -184,6 +188,8 @@ impl Hat {
             disable_async_tree_computation: false,
             #[cfg(test)]
             manual_tree_computation: false,
+            #[cfg(test)]
+            without_queryable_list_fix: false,
         }
     }
 
@@ -195,6 +201,11 @@ impl Hat {
     #[cfg(all(test, feature = "test"))]
     pub(crate) fn set_manual_tree_computation(&mut self, value: bool) {
         self.manual_tree_computation = value;
+    }
+
+    #[cfg(all(test, feature = "test"))]
+    pub(crate) fn set_without_queryable_list_fix(&mut self, value: bool) {
+        self.without_queryable_list_fix = value;
     }
 
     #[cfg(all(test, feature = "test"))]
