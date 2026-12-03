@@ -23,10 +23,11 @@ use std::sync::{Arc, Weak};
 
 use zenoh_core::zread;
 use zenoh_protocol::{
-    core::{Region, WhatAmI},
+    core::{ExprId, Region, WhatAmI, WireExpr},
     network::{
         declare::queryable::ext::QueryableInfoType,
         interest::{InterestMode, InterestOptions},
+        Mapping,
     },
 };
 
@@ -179,19 +180,25 @@ fn closed_face_is_released_after_unmapping_a_key_another_face_owns() {
     assert_released(&router, KEY, &closed);
 }
 
-/// Same as the previous tests with an interceptor on every face, whose caches live in the
-/// contexts that are removed.
-#[test]
-fn closed_face_is_released_with_interceptors() {
-    try_init_tracing_subscriber();
-    let router = HarnessBuilder::new()
+/// A router with an interceptor on every face (downsampling that lets everything through), whose
+/// caches live in the faces' contexts.
+fn router_with_interceptors() -> Harness {
+    HarnessBuilder::new()
         .mode(WhatAmI::Router)
         .subregions([Region::Local, Region::default_south(WhatAmI::Client)])
         .config(
             "downsampling",
             r#"[{ flows: ["ingress", "egress"], messages: ["put"], rules: [{ key_expr: "shared/**", freq: 1000000000.0 }] }]"#,
         )
-        .build();
+        .build()
+}
+
+/// Same as the previous tests with an interceptor on every face, whose caches live in the
+/// contexts that are removed.
+#[test]
+fn closed_face_is_released_with_interceptors() {
+    try_init_tracing_subscriber();
+    let router = router_with_interceptors();
     let owner = client(&router);
     owner.declare_subscriber(None, 1, KEY);
     let short = client(&router);
@@ -206,6 +213,63 @@ fn closed_face_is_released_with_interceptors() {
 
     assert_released(&router, KEY, &closed);
     assert_eq!(owner.recorder().pushes().len(), 2);
+}
+
+/// The id that the context of face `id` in the resource of `key` records for the face's own
+/// mapping of the key, or `None` without context.
+fn remote_expr_id(router: &Harness, key: &str, id: usize) -> Option<Option<ExprId>> {
+    let tables = zread!(router.gateway.tables.tables);
+    let res = Resource::get_resource(tables.data._get_root(), key)?;
+    let ctx = res.face_ctxs.get(&id)?;
+    Some(ctx.remote_expr_id)
+}
+
+/// A face may map one key expression under several ids. Releasing one of them must leave the face's
+/// context in place while another id still maps the key (data sent with that id is intercepted,
+/// and its release updates the interceptors' caches in the context); releasing the last one, or
+/// closing, then releases the face.
+#[test_case::test_case(7, 8, false; "release 7 then 8")]
+#[test_case::test_case(8, 7, false; "release 8 then 7")]
+#[test_case::test_case(7, 8, true; "release 7 then close")]
+#[test_case::test_case(8, 7, true; "release 8 then close")]
+fn key_mapped_under_two_ids_keeps_its_context_until_both_are_released(
+    first: ExprId,
+    second: ExprId,
+    then_close: bool,
+) {
+    try_init_tracing_subscriber();
+    let router = router_with_interceptors();
+    let owner = client(&router);
+    owner.declare_subscriber(None, 1, KEY);
+    let short = client(&router);
+    let short_id = short.face.state.id;
+    short.declare_keyexpr(None, 7, KEY);
+    short.declare_keyexpr(None, 8, KEY);
+
+    short.undeclare_keyexpr(first);
+    let kept = remote_expr_id(&router, KEY, short_id);
+    short.put(
+        WireExpr {
+            scope: second,
+            suffix: "".into(),
+            mapping: Mapping::Sender,
+        },
+        vec![1],
+    );
+    if !then_close {
+        short.undeclare_keyexpr(second);
+        assert_eq!(remote_expr_id(&router, KEY, short_id), None);
+    }
+    let closed = close(short);
+
+    assert_eq!(
+        kept,
+        Some(Some(second)),
+        "after releasing {first}, the context must stay and record {second}, which still maps the key"
+    );
+    assert_eq!(owner.recorder().pushes().len(), 1);
+    assert_released(&router, KEY, &closed);
+    assert_eq!(contexts(&router, KEY), Some(vec![owner.face.state.id]));
 }
 
 /// A face that closes as the last owner of a key releases the key, and itself (unchanged
