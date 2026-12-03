@@ -745,8 +745,6 @@ impl Hat {
     /// the `remote_*_of` methods), and it stays. With the resources returned, the dispatcher
     /// takes back what this router gave the other regions on behalf of this one, as it does
     /// after an undeclaration.
-    ///
-    /// Queryables do not follow this rule yet, see the note below.
     fn unregister_router_entities(
         &mut self,
         zid: &ZenohIdProto,
@@ -769,19 +767,17 @@ impl Hat {
 
         let mut removed_queryables = HashSet::new();
         for mut res in self.router_qabls.iter().cloned().collect_vec() {
-            // NOTE: a resource that keeps the queryable of this router itself is not returned
-            // yet. Returning it makes this router, and the routers after it, undeclare their
-            // copies. A router without the fix of `unregister_queryable` (a resource stays listed
-            // with the queryable of the router itself) then no longer announces its own queryable
-            // to the routers that join later.
-            self.res_hat_mut(&mut res)
-                .router_qabls
-                .retain(|router, _| !removed_routers.contains(router));
-
-            if self.res_hat(&res).router_qabls.is_empty() {
-                self.router_qabls.retain(|r| !Arc::ptr_eq(r, &res));
-                removed_queryables.insert(res);
+            let qabls = &mut self.res_hat_mut(&mut res).router_qabls;
+            let len = qabls.len();
+            qabls.retain(|router, _| !removed_routers.contains(router));
+            if qabls.len() == len || qabls.keys().any(|router| router != zid) {
+                continue;
             }
+
+            if qabls.is_empty() {
+                self.router_qabls.retain(|r| !Arc::ptr_eq(r, &res));
+            }
+            removed_queryables.insert(res);
         }
 
         let mut removed_tokens = HashSet::new();
