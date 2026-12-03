@@ -91,6 +91,21 @@ async fn transports_opened(router: &Session) -> f64 {
         .unwrap_or_else(|| panic!("no transports_opened gauge in:\n{text}"))
 }
 
+/// Returns once the router has processed what `session` sent before: the session sends its
+/// declarations (control priority) before this query (data priority) on the same link, and the
+/// router handles a link's messages in order, so its reply comes after it handled them.
+async fn router_has_processed(session: &Session, router: zenoh::session::ZenohId) {
+    let replies = session
+        .get(format!("@/{router}/router"))
+        .timeout(TIMEOUT)
+        .await
+        .unwrap();
+    assert!(
+        replies.into_iter().next().is_some(),
+        "the router answers its admin space"
+    );
+}
+
 async fn settled_transports_opened(router: &Session, expected: f64) -> f64 {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -128,9 +143,11 @@ async fn router_releases_sessions_closed_while_another_session_owns_their_keys()
             sub.undeclare().wait().unwrap();
             qabl.undeclare().wait().unwrap();
             token.undeclare().wait().unwrap();
+            router_has_processed(&session, router.zid()).await;
             ztimeout!(session.close()).unwrap();
         } else {
             // still declared when the session closes
+            router_has_processed(&session, router.zid()).await;
             ztimeout!(session.close()).unwrap();
             drop((sub, qabl, token));
         }
