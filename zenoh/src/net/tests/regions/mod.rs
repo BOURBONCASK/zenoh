@@ -29,6 +29,7 @@ mod forwarding;
 mod interest;
 mod nodeidx_reuse;
 mod oam;
+mod owner_loss;
 
 use std::{
     any::Any,
