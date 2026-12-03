@@ -205,6 +205,7 @@ impl HatTokenTrait for Hat {
         {
             get_mut_unchecked(ctx).token = false;
         }
+        Resource::remove_unused_face_ctx(&mut res, ctx.src_face);
 
         Some(res)
     }
