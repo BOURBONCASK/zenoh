@@ -446,7 +446,11 @@ impl HatQueriesTrait for Hat {
         // NOTE: the queryable of this router itself, if any, is still there: the resource stays
         // listed with it, or the routers that join later are not sent it (see
         // `Hat::queries_tree_change`).
-        if self.res_hat(&res).router_qabls.is_empty() {
+        let listed = !self.res_hat(&res).router_qabls.is_empty();
+        // Before the fix, the resource was only kept for the queryables of other routers.
+        #[cfg(test)]
+        let listed = listed && (new_info.is_some() || !self.without_queryable_list_fix);
+        if !listed {
             self.router_qabls.retain(|r| !Arc::ptr_eq(r, &res));
         }
 
