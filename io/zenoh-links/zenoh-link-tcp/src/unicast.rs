@@ -301,7 +301,8 @@ impl LinkUnicastTrait for LinkUnicastTcp {
         // `into_std` deregisters the fd from the tokio reactor that accepted or
         // connected it; re-register it for WRITABLE interest only, so incoming
         // data (now read by io_uring) no longer wakes a reactor. The registration
-        // goes to the TX runtime, whatever runtime establishes the link: see
+        // goes to the TX runtime, whatever runtime establishes the link, for
+        // accepted links as well as outbound ones: see
         // `zenoh_link_commons::with_tx_runtime`.
         let stream = stream.into_std()?;
         let fd = zenoh_link_commons::with_tx_runtime(|| {

@@ -38,11 +38,26 @@
 //! the caller cancels the connection attempt, and errors and panics surface
 //! there as before.
 //!
+//! With an active io_uring backend, a TCP link re-registers its socket for
+//! writing only while the link is set up, outbound or accepted. That
+//! registration is made with TX current too, so the writable readiness of
+//! accepted TCP links also moves to TX in that case. Accepted TLS links do not
+//! take that path and stay on the runtime that accepted them.
+//!
 //! QUIC links are not moved: their socket is read and written by QUIC's
 //! endpoint and connection drivers, tasks of the runtime that creates them,
 //! and moving those to TX would make the link's receive processing and timers
-//! wait whenever TX waits. A QUIC link whose drivers run on `Net` is exposed to
-//! the same defect only when a burst outgrows its flow-control window.
+//! wait whenever TX waits. QUIC is unchanged and remains exposed to the same
+//! defect: a write waits for the driver when the currently available buffering
+//! or flow-control credit is exhausted, which earlier traffic can already have
+//! done, and progress then needs the runtime that may be blocked. Its
+//! receive processing and timers also wait for that runtime.
+//!
+//! The soundness of the helpers was reviewed for these two call sites. A
+//! future polled through [`in_tx_runtime`] runs on the caller's worker, but
+//! any timer or task it creates belongs to TX, so it must not create timers or
+//! tasks that it expects on the caller's runtime. It must not hold a runtime
+//! enter guard of its own across a pending poll.
 
 use std::future::Future;
 
@@ -50,6 +65,9 @@ use zenoh_runtime::ZRuntime;
 
 /// Runs `f` with the TX runtime as the current Tokio runtime: a socket that
 /// `f` registers belongs to TX. So would any task or timer that `f` creates.
+///
+/// Reviewed for registering a socket (see the module documentation); `f` must
+/// not create timers or tasks that it expects on the caller's runtime.
 pub fn with_tx_runtime<R>(f: impl FnOnce() -> R) -> R {
     let _guard = ZRuntime::TX.enter();
     f()
@@ -58,6 +76,10 @@ pub fn with_tx_runtime<R>(f: impl FnOnce() -> R) -> R {
 /// Awaits `future` in the caller's task, with the TX runtime as the current
 /// Tokio runtime while it is polled: a socket that the future registers
 /// belongs to TX. So would any task or timer that it creates.
+///
+/// Reviewed for `TcpSocket::connect` (see the module documentation). The
+/// future must not create timers or tasks that it expects on the caller's
+/// runtime, and must not hold a runtime enter guard across a pending poll.
 pub async fn in_tx_runtime<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     std::future::poll_fn(|cx| {
