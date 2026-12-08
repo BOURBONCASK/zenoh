@@ -40,9 +40,10 @@
 //! 4, because the blocked push only returns, failed, at `wait_before_close`,
 //! or earlier, when a short write during steps 1-3 already closes the link.
 //!
-//! With the `uring` feature, the test also checks that the io_uring backend
-//! is running, since the TCP link then re-registers its socket while the link
-//! is set up.
+//! With the `uring` feature, the test also checks that the connecting manager
+//! runs an io_uring backend of its own (each manager starts one, or falls back
+//! to Tokio on its own), since the TCP link then re-registers its socket while
+//! the link is set up.
 //!
 //! The process runs with a `Net` runtime of exactly one worker: the test sets
 //! `ZENOH_RUNTIME` before any thread is started and checks it (nextest runs
@@ -273,11 +274,16 @@ async fn run() {
     let proxy = spawn_stallable_proxy(proxy_listener, target, stall_rx, proxy_state.clone());
 
     // The link is opened from a task of the Net runtime, as a router's connector does.
+    #[cfg(feature = "uring")]
+    let rings_before = io_uring_instances();
     let connect_manager = manager(2);
+    // The listener's manager is still alive: an increase is the connecting
+    // manager's own backend.
     #[cfg(feature = "uring")]
     assert!(
-        io_uring_instances() > 0,
-        "precondition: the io_uring backend is not running in this process"
+        io_uring_instances() > rings_before,
+        "precondition: the connecting manager has no io_uring backend of its own \
+         ({rings_before} io_uring instances before it was built, none added)"
     );
     let endpoint: EndPoint = format!("tcp/{proxy_addr}#so_sndbuf={SNDBUF}")
         .parse()
