@@ -61,3 +61,14 @@ package(zenoh) and test(net::tests::regions)
 """
 retries = 0
 slow-timeout = { period = "2s", terminate-after = 1 }
+
+# These tests make a link's socket and queue fill up and check that the link is still written
+# afterwards. Other tests running in parallel can delay the drain past their deadlines, and a
+# retry would hide a regression, so they run alone and once.
+[[profile.default.overrides]]
+filter = """
+binary(unicast_outbound_readiness) | binary(router_restart_declaration_burst)
+"""
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 2 }
+threads-required = 'num-cpus'
