@@ -99,8 +99,9 @@ impl<'a> TcpSocketConfig<'a> {
 
         // Build a TcpStream from TcpSocket
         // https://docs.rs/tokio/latest/tokio/net/struct.TcpSocket.html
-        let stream = socket
-            .connect(*dst_addr)
+        // The stream is registered with the runtime that is current when it connects:
+        // TX, see `crate::outbound`.
+        let stream = crate::outbound::in_tx_runtime(socket.connect(*dst_addr))
             .await
             .map_err(|e| zerror!("{}: {}", dst_addr, e))?;
 

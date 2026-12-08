@@ -300,9 +300,13 @@ impl LinkUnicastTrait for LinkUnicastTcp {
         };
         // `into_std` deregisters the fd from the tokio reactor that accepted or
         // connected it; re-register it for WRITABLE interest only, so incoming
-        // data (now read by io_uring) no longer wakes that reactor.
+        // data (now read by io_uring) no longer wakes a reactor. The registration
+        // goes to the TX runtime, whatever runtime establishes the link: see
+        // `zenoh_link_commons::with_tx_runtime`.
         let stream = stream.into_std()?;
-        let fd = AsyncFd::with_interest(stream, Interest::WRITABLE)?;
+        let fd = zenoh_link_commons::with_tx_runtime(|| {
+            AsyncFd::with_interest(stream, Interest::WRITABLE)
+        })?;
         *slot = TcpSocket::WriteOnly(fd);
         // No log statement here: the transport calls this while it holds the
         // write lock on its link table, and formatting a transport for another
