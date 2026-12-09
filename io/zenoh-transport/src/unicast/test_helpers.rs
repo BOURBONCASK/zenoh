@@ -296,7 +296,8 @@ impl UnregistrationGate {
         self.state.arrived.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// The number of deletions that are waiting at the gate.
+    /// The number of deletions that are waiting at the gate. A deletion that is cancelled while
+    /// it waits is no longer counted.
     pub fn waiting(&self) -> usize {
         self.state.waiting.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -340,6 +341,23 @@ pub fn gate_unregistrations(zid: ZenohIdProto, passing: usize) -> Unregistration
     UnregistrationGate { zid, state }
 }
 
+/// Counts a deletion as waiting at an unregistration gate for as long as it exists, so that a
+/// deletion that is cancelled while it waits stops being counted.
+struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn new(waiting: &'a std::sync::atomic::AtomicUsize) -> Self {
+        waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Waiting(waiting)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Waits at the unregistration gate of the node `zid`, if tests have set one.
 pub(crate) async fn unregistration_gate(zid: &ZenohIdProto) {
     let state = UNREGISTRATION_GATES
@@ -349,14 +367,14 @@ pub(crate) async fn unregistration_gate(zid: &ZenohIdProto) {
         .find(|(gated, _)| gated == zid)
         .map(|(_, state)| state.clone());
     if let Some(state) = state {
-        use std::sync::atomic::Ordering::SeqCst;
-        state.arrived.fetch_add(1, SeqCst);
-        state.waiting.fetch_add(1, SeqCst);
+        state
+            .arrived
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _waiting = Waiting::new(&state.waiting);
         // a permit is spent by the deletion that takes it; a closed gate lets everyone go
         if let Ok(permit) = state.permits.acquire().await {
             permit.forget();
         }
-        state.waiting.fetch_sub(1, SeqCst);
     }
 }
 
