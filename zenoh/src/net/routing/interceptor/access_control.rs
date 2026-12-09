@@ -18,14 +18,22 @@
 //!
 //! [Click here for Zenoh's documentation](https://docs.rs/zenoh/latest/zenoh)
 
-use std::{any::Any, collections::HashSet, iter, sync::Arc};
+use std::{
+    any::Any,
+    collections::HashSet,
+    iter,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+};
 
 use itertools::Itertools;
 use zenoh_config::{
-    AclConfig, AclMessage, CertCommonName, InterceptorFlow, Interface, Permission, Username,
-    ZenohId,
+    AclConfig, AclMessage, CertCommonName, InterceptorFlow, InterceptorLink, Interface, Permission,
+    Username, ZenohId,
 };
-use zenoh_keyexpr::keyexpr;
+use zenoh_keyexpr::{keyexpr, OwnedKeyExpr};
 use zenoh_link::LinkAuthId;
 use zenoh_protocol::{
     core::ZenohIdProto,
@@ -55,10 +63,17 @@ pub struct AuthSubject {
     name: String,
 }
 
-struct EgressAclEnforcer {
+/// What the permissions of one face in one flow are decided from. It is fixed when the
+/// interceptors of the face are created, and shared by the enforcer and its [`Cache`] entries.
+struct AclContext {
     policy_enforcer: Arc<PolicyEnforcer>,
     subject: Vec<AuthSubject>,
     zid: ZenohIdProto,
+    flow: InterceptorFlow,
+}
+
+struct EgressAclEnforcer {
+    context: Arc<AclContext>,
     #[cfg(feature = "stats")]
     stats: zenoh_stats::DropStats,
 }
@@ -67,30 +82,30 @@ impl EgressAclEnforcer {
     #[inline]
     fn cached_result_or_action(
         &self,
-        cached_permission: Option<Permission>,
+        cache: Option<&Cache>,
         action: AclMessage,
         log_msg: &str,
         key_expr: KeyExpr,
     ) -> Permission {
-        match cached_permission {
+        match cache.map(|cache| cache.permission(action, log_msg)) {
             Some(p) => {
                 match p {
                     Permission::Allow => tracing::trace!(
                         "Using cached result: {} is authorized to {} on {}",
-                        self.zid(),
+                        self.context.zid(),
                         log_msg,
                         key_expr
                     ),
                     Permission::Deny => tracing::trace!(
                         "Using cached result: {} is unauthorized to {} on {}",
-                        self.zid(),
+                        self.context.zid(),
                         log_msg,
                         key_expr
                     ),
                 }
                 p
             }
-            None => self.action(action, log_msg, &key_expr),
+            None => self.context.action(action, log_msg, &key_expr),
         }
     }
 
@@ -117,12 +132,8 @@ impl EgressAclEnforcer {
                 let Some(token) = ctx.full_keyexpr(msg) else {
                     return false;
                 };
-                if self.cached_result_or_action(
-                    cache.map(|c| c.query),
-                    AclMessage::Query,
-                    "Query (egress)",
-                    token,
-                ) == Permission::Deny
+                if self.cached_result_or_action(cache, AclMessage::Query, "Query (egress)", token)
+                    == Permission::Deny
                 {
                     return false;
                 }
@@ -131,12 +142,8 @@ impl EgressAclEnforcer {
                 let Some(token) = ctx.full_keyexpr(msg) else {
                     return false;
                 };
-                if self.cached_result_or_action(
-                    cache.map(|c| c.reply),
-                    AclMessage::Reply,
-                    "Reply (egress)",
-                    token,
-                ) == Permission::Deny
+                if self.cached_result_or_action(cache, AclMessage::Reply, "Reply (egress)", token)
+                    == Permission::Deny
                 {
                     return false;
                 }
@@ -148,12 +155,8 @@ impl EgressAclEnforcer {
                 let Some(token) = ctx.full_keyexpr(msg) else {
                     return false;
                 };
-                if self.cached_result_or_action(
-                    cache.map(|c| c.put),
-                    AclMessage::Put,
-                    "Put (egress)",
-                    token,
-                ) == Permission::Deny
+                if self.cached_result_or_action(cache, AclMessage::Put, "Put (egress)", token)
+                    == Permission::Deny
                 {
                     return false;
                 }
@@ -165,12 +168,8 @@ impl EgressAclEnforcer {
                 let Some(token) = ctx.full_keyexpr(msg) else {
                     return false;
                 };
-                if self.cached_result_or_action(
-                    cache.map(|c| c.delete),
-                    AclMessage::Delete,
-                    "Delete (egress)",
-                    token,
-                ) == Permission::Deny
+                if self.cached_result_or_action(cache, AclMessage::Delete, "Delete (egress)", token)
+                    == Permission::Deny
                 {
                     return false;
                 }
@@ -183,7 +182,7 @@ impl EgressAclEnforcer {
                     return false;
                 };
                 if self.cached_result_or_action(
-                    cache.map(|c| c.declare_subscriber),
+                    cache,
                     AclMessage::DeclareSubscriber,
                     "Declare Subscriber (egress)",
                     token,
@@ -202,7 +201,7 @@ impl EgressAclEnforcer {
                 // Undeclaration filtering diverges between ingress and egress:
                 // in egress the keyexpr has to be provided in the RoutingContext
                 if self.cached_result_or_action(
-                    cache.map(|c| c.declare_subscriber),
+                    cache,
                     AclMessage::DeclareSubscriber,
                     "Undeclare Subscriber (egress)",
                     token,
@@ -219,7 +218,7 @@ impl EgressAclEnforcer {
                     return false;
                 };
                 if self.cached_result_or_action(
-                    cache.map(|c| c.declare_queryable),
+                    cache,
                     AclMessage::DeclareQueryable,
                     "Declare Queryable (egress)",
                     token,
@@ -238,7 +237,7 @@ impl EgressAclEnforcer {
                 // Undeclaration filtering diverges between ingress and egress:
                 // in egress the keyexpr has to be provided in the RoutingContext
                 if self.cached_result_or_action(
-                    cache.map(|c| c.declare_queryable),
+                    cache,
                     AclMessage::DeclareQueryable,
                     "Undeclare Queryable (egress)",
                     token,
@@ -255,7 +254,7 @@ impl EgressAclEnforcer {
                     return false;
                 };
                 if self.cached_result_or_action(
-                    cache.map(|c| c.declare_token),
+                    cache,
                     AclMessage::LivelinessToken,
                     "Liveliness Token (egress)",
                     token,
@@ -274,7 +273,7 @@ impl EgressAclEnforcer {
                 // Undeclaration filtering diverges between ingress and egress:
                 // in egress the keyexpr has to be provided in the RoutingContext
                 if self.cached_result_or_action(
-                    cache.map(|c| c.declare_token),
+                    cache,
                     AclMessage::LivelinessToken,
                     "Undeclare Liveliness Token (egress)",
                     token,
@@ -292,7 +291,7 @@ impl EgressAclEnforcer {
                     return false;
                 };
                 if self.cached_result_or_action(
-                    cache.map(|c| c.query_token),
+                    cache,
                     AclMessage::LivelinessQuery,
                     "Liveliness Query (egress)",
                     token,
@@ -310,7 +309,7 @@ impl EgressAclEnforcer {
                     return false;
                 };
                 if self.cached_result_or_action(
-                    cache.map(|c| c.declare_liveliness_subscriber),
+                    cache,
                     AclMessage::DeclareLivelinessSubscriber,
                     "Declare Liveliness Subscriber (egress)",
                     token,
@@ -332,7 +331,7 @@ impl EgressAclEnforcer {
                 // InterestMode::Final filtering diverges between ingress and egress:
                 // in egress the keyexpr has to be provided in the RoutingContext
                 if self.cached_result_or_action(
-                    cache.map(|c| c.declare_liveliness_subscriber),
+                    cache,
                     AclMessage::DeclareLivelinessSubscriber,
                     "Undeclare Liveliness Subscriber (egress)",
                     token,
@@ -365,9 +364,7 @@ impl EgressAclEnforcer {
 }
 
 struct IngressAclEnforcer {
-    policy_enforcer: Arc<PolicyEnforcer>,
-    subject: Vec<AuthSubject>,
-    zid: ZenohIdProto,
+    context: Arc<AclContext>,
     #[cfg(feature = "stats")]
     stats: zenoh_stats::DropStats,
 }
@@ -376,53 +373,53 @@ impl IngressAclEnforcer {
     #[inline]
     fn cached_result_or_action(
         &self,
-        cached_permission: Option<Permission>,
+        cache: Option<&Cache>,
         action: AclMessage,
         log_msg: &str,
         key_expr: KeyExpr,
     ) -> Permission {
-        match cached_permission {
+        match cache.map(|cache| cache.permission(action, log_msg)) {
             Some(p) => {
                 match p {
                     Permission::Allow => tracing::trace!(
                         "Using cached result: {} is authorized to {} on {}",
-                        self.zid(),
+                        self.context.zid(),
                         log_msg,
                         key_expr
                     ),
                     Permission::Deny => tracing::trace!(
                         "Using cached result: {} is unauthorized to {} on {}",
-                        self.zid(),
+                        self.context.zid(),
                         log_msg,
                         key_expr
                     ),
                 }
                 p
             }
-            None => self.action(action, log_msg, &key_expr),
+            None => self.context.action(action, log_msg, &key_expr),
         }
     }
 
     #[inline]
     fn cached_result_or_action_undecl(
         &self,
-        cached_permission: Option<Permission>,
+        cache: Option<&Cache>,
         action: AclMessage,
         log_msg: &str,
         key_expr: Option<KeyExpr>,
     ) -> Permission {
-        match cached_permission {
+        match cache.map(|cache| cache.permission(action, log_msg)) {
             Some(p) => {
                 match p {
                     Permission::Allow => tracing::trace!(
                         "Using cached result: {} is authorized to {} on {:?}",
-                        self.zid(),
+                        self.context.zid(),
                         log_msg,
                         key_expr
                     ),
                     Permission::Deny => tracing::trace!(
                         "Using cached result: {} is unauthorized to {} on {:?}",
-                        self.zid(),
+                        self.context.zid(),
                         log_msg,
                         key_expr
                     ),
@@ -434,7 +431,7 @@ impl IngressAclEnforcer {
                 // If it's not set, we let the undeclaration pass, it will be rejected by the routing logic
                 // if its associated declaration was denied.
                 match key_expr {
-                    Some(token) => self.action(action, log_msg, &token),
+                    Some(token) => self.context.action(action, log_msg, &token),
                     None => Permission::Allow,
                 }
             }
@@ -464,12 +461,8 @@ impl IngressAclEnforcer {
                 let Some(token) = ctx.full_keyexpr(msg) else {
                     return false;
                 };
-                if self.cached_result_or_action(
-                    cache.map(|c| c.query),
-                    AclMessage::Query,
-                    "Query (ingress)",
-                    token,
-                ) == Permission::Deny
+                if self.cached_result_or_action(cache, AclMessage::Query, "Query (ingress)", token)
+                    == Permission::Deny
                 {
                     return false;
                 }
@@ -478,12 +471,8 @@ impl IngressAclEnforcer {
                 let Some(token) = ctx.full_keyexpr(msg) else {
                     return false;
                 };
-                if self.cached_result_or_action(
-                    cache.map(|c| c.reply),
-                    AclMessage::Reply,
-                    "Reply (ingress)",
-                    token,
-                ) == Permission::Deny
+                if self.cached_result_or_action(cache, AclMessage::Reply, "Reply (ingress)", token)
+                    == Permission::Deny
                 {
                     return false;
                 }
@@ -495,12 +484,8 @@ impl IngressAclEnforcer {
                 let Some(token) = ctx.full_keyexpr(msg) else {
                     return false;
                 };
-                if self.cached_result_or_action(
-                    cache.map(|c| c.put),
-                    AclMessage::Put,
-                    "Put (ingress)",
-                    token,
-                ) == Permission::Deny
+                if self.cached_result_or_action(cache, AclMessage::Put, "Put (ingress)", token)
+                    == Permission::Deny
                 {
                     return false;
                 }
@@ -513,7 +498,7 @@ impl IngressAclEnforcer {
                     return false;
                 };
                 if self.cached_result_or_action(
-                    cache.map(|c| c.delete),
+                    cache,
                     AclMessage::Delete,
                     "Delete (ingress)",
                     token,
@@ -530,7 +515,7 @@ impl IngressAclEnforcer {
                     return false;
                 };
                 if self.cached_result_or_action(
-                    cache.map(|c| c.declare_subscriber),
+                    cache,
                     AclMessage::DeclareSubscriber,
                     "Declare Subscriber (ingress)",
                     token,
@@ -548,7 +533,7 @@ impl IngressAclEnforcer {
                 // If it's not set, we let the undeclaration pass, it will be rejected by the routing logic
                 // if its associated declaration was denied.
                 if self.cached_result_or_action_undecl(
-                    cache.map(|c| c.declare_subscriber),
+                    cache,
                     AclMessage::DeclareSubscriber,
                     "Undeclare Subscriber (ingress)",
                     ctx.full_keyexpr(msg),
@@ -565,7 +550,7 @@ impl IngressAclEnforcer {
                     return false;
                 };
                 if self.cached_result_or_action(
-                    cache.map(|c| c.declare_queryable),
+                    cache,
                     AclMessage::DeclareQueryable,
                     "Declare Queryable (ingress)",
                     token,
@@ -583,7 +568,7 @@ impl IngressAclEnforcer {
                 // If it's not set, we let the undeclaration pass, it will be rejected by the routing logic
                 // if its associated declaration was denied.
                 if self.cached_result_or_action_undecl(
-                    cache.map(|c| c.declare_queryable),
+                    cache,
                     AclMessage::DeclareQueryable,
                     "Undeclare Queryable (ingress)",
                     ctx.full_keyexpr(msg),
@@ -600,7 +585,7 @@ impl IngressAclEnforcer {
                     return false;
                 };
                 if self.cached_result_or_action(
-                    cache.map(|c| c.declare_token),
+                    cache,
                     AclMessage::LivelinessToken,
                     "Liveliness Token (ingress)",
                     token,
@@ -619,7 +604,7 @@ impl IngressAclEnforcer {
                 // If it's not set, we let the undeclaration pass, it will be rejected by the routing logic
                 // if its associated declaration was denied.
                 if self.cached_result_or_action_undecl(
-                    cache.map(|c| c.declare_token),
+                    cache,
                     AclMessage::LivelinessToken,
                     "Undeclare Liveliness Token (ingress)",
                     ctx.full_keyexpr(msg),
@@ -637,7 +622,7 @@ impl IngressAclEnforcer {
                     return false;
                 };
                 if self.cached_result_or_action(
-                    cache.map(|c| c.query_token),
+                    cache,
                     AclMessage::LivelinessQuery,
                     "Liveliness Query (ingress)",
                     token,
@@ -655,7 +640,7 @@ impl IngressAclEnforcer {
                     return false;
                 };
                 if self.cached_result_or_action(
-                    cache.map(|c| c.declare_liveliness_subscriber),
+                    cache,
                     AclMessage::DeclareLivelinessSubscriber,
                     "Declare Liveliness Subscriber (ingress)",
                     token,
@@ -717,6 +702,53 @@ pub(crate) fn acl_interceptor_factories(
     Ok(res)
 }
 
+impl AclEnforcer {
+    /// Selects the configured subjects that one of the combinations of the given attributes of a
+    /// transport matches, each subject once.
+    ///
+    /// A subject is one entry of the policy map and decides the same whichever combination
+    /// selected it. A link that reports several network interfaces selects the same subjects once
+    /// per interface: kept once per combination, every permission check that ends in a denial
+    /// would walk the same rule trees once per interface.
+    fn auth_subjects(
+        &self,
+        username: Option<Username>,
+        interfaces: Vec<Option<Interface>>,
+        cert_common_names: Vec<Option<CertCommonName>>,
+        link_protocols: Vec<Option<InterceptorLink>>,
+        zid: ZenohId,
+    ) -> Vec<AuthSubject> {
+        let mut auth_subjects = Vec::new();
+        let mut auth_subject_ids = HashSet::new();
+
+        for ((((username, interface), cert_common_name), link_protocol), zid) in
+            iter::once(username)
+                .cartesian_product(interfaces)
+                .cartesian_product(cert_common_names)
+                .cartesian_product(link_protocols)
+                .cartesian_product(iter::once(Some(zid)))
+        {
+            let query = SubjectQuery {
+                interface,
+                cert_common_name,
+                username,
+                link_protocol,
+                zid,
+            };
+
+            for entry in self.enforcer.subject_store.query(&query) {
+                if auth_subject_ids.insert(entry.id) {
+                    auth_subjects.push(AuthSubject {
+                        id: entry.id,
+                        name: format!("{query}"),
+                    });
+                }
+            }
+        }
+        auth_subjects
+    }
+}
+
 impl InterceptorFactoryTrait for AclEnforcer {
     fn new_transport_unicast(
         &self,
@@ -772,30 +804,8 @@ impl InterceptorFactoryTrait for AclEnforcer {
             tracing::warn!("Transport returned multiple network interfaces, current ACL logic might incorrectly apply filters in this case!");
         }
 
-        let mut auth_subjects = HashSet::new();
-
-        for ((((username, interface), cert_common_name), link_protocol), zid) in
-            iter::once(username)
-                .cartesian_product(interfaces)
-                .cartesian_product(cert_common_names)
-                .cartesian_product(link_protocols)
-                .cartesian_product(iter::once(Some(zid)))
-        {
-            let query = SubjectQuery {
-                interface,
-                cert_common_name,
-                username,
-                link_protocol,
-                zid,
-            };
-
-            for entry in self.enforcer.subject_store.query(&query) {
-                auth_subjects.insert(AuthSubject {
-                    id: entry.id,
-                    name: format!("{query}"),
-                });
-            }
-        }
+        let auth_subjects =
+            self.auth_subjects(username, interfaces, cert_common_names, link_protocols, zid);
 
         let zid = match transport.get_zid() {
             Ok(zid) => zid,
@@ -804,8 +814,6 @@ impl InterceptorFactoryTrait for AclEnforcer {
                 return (None, None);
             }
         };
-        // FIXME: Investigate if `AuthSubject` can have duplicates above and try to avoid this conversion
-        let auth_subjects = auth_subjects.into_iter().collect::<Vec<AuthSubject>>();
         if auth_subjects.is_empty() {
             tracing::info!(
                 "{zid} did not match any configured ACL subject. Default permission `{:?}` will be applied on all messages",
@@ -821,16 +829,22 @@ impl InterceptorFactoryTrait for AclEnforcer {
             return (None, None);
         };
         let ingress_interceptor = Box::new(IngressAclEnforcer {
-            policy_enforcer: self.enforcer.clone(),
-            zid,
-            subject: auth_subjects.clone(),
+            context: Arc::new(AclContext {
+                policy_enforcer: self.enforcer.clone(),
+                subject: auth_subjects.clone(),
+                zid,
+                flow: InterceptorFlow::Ingress,
+            }),
             #[cfg(feature = "stats")]
             stats: stats.clone(),
         });
         let egress_interceptor = Box::new(EgressAclEnforcer {
-            policy_enforcer: self.enforcer.clone(),
-            zid,
-            subject: auth_subjects,
+            context: Arc::new(AclContext {
+                policy_enforcer: self.enforcer.clone(),
+                subject: auth_subjects,
+                zid,
+                flow: InterceptorFlow::Egress,
+            }),
             #[cfg(feature = "stats")]
             stats: stats.clone(),
         });
@@ -860,52 +874,81 @@ impl InterceptorFactoryTrait for AclEnforcer {
     }
 }
 
+/// The permissions of one face in one flow on one key expression, each decided on first use.
+///
+/// An entry is created for every key expression that is declared to or by a face, while the
+/// routing tables are write-locked, and a face typically exchanges one or two kinds of message
+/// on a key expression (e.g. only `DeclareQueryable` and `Query` for a queryable). Deciding the
+/// nine permissions when the entry is created would walk the rule trees of every subject of the
+/// face eighteen times (both flows) for each key expression, under that lock.
+///
+/// A permission is decided from the entry alone: the [`AclContext`] of the enforcer that created
+/// the entry and the key expression the entry was created for, both immutable. It therefore does
+/// not depend on when it is decided, on the message that needs it or on the enforcer that asks
+/// for it, and deciding it again gives the same result.
 struct Cache {
-    query: Permission,
-    reply: Permission,
-    put: Permission,
-    delete: Permission,
-    declare_subscriber: Permission,
-    declare_queryable: Permission,
-    declare_token: Permission,
-    query_token: Permission,
-    declare_liveliness_subscriber: Permission,
+    context: Arc<AclContext>,
+    key_expr: OwnedKeyExpr,
+    /// Two bits per [`AclMessage`]: [`Cache::RESOLVED`] and [`Cache::ALLOW`], shifted by
+    /// [`Cache::shift`]. A permission is published with a single `fetch_or`, so the two bits of a
+    /// message are never observed apart, and concurrent first uses publish the same bits.
+    permissions: AtomicU32,
+}
+
+impl Cache {
+    const RESOLVED: u32 = 0b01;
+    const ALLOW: u32 = 0b10;
+
+    fn new(context: &Arc<AclContext>, key_expr: &keyexpr) -> Self {
+        Cache {
+            context: context.clone(),
+            key_expr: key_expr.into(),
+            permissions: AtomicU32::new(0),
+        }
+    }
+
+    const fn shift(action: AclMessage) -> u32 {
+        2 * match action {
+            AclMessage::Put => 0,
+            AclMessage::Delete => 1,
+            AclMessage::DeclareSubscriber => 2,
+            AclMessage::Query => 3,
+            AclMessage::DeclareQueryable => 4,
+            AclMessage::Reply => 5,
+            AclMessage::LivelinessToken => 6,
+            AclMessage::DeclareLivelinessSubscriber => 7,
+            AclMessage::LivelinessQuery => 8,
+        }
+    }
+
+    /// The permission of `action` on the key expression of this entry, decided on first use.
+    ///
+    /// Nothing is held while the permission is decided: threads that need the same permission
+    /// at the same time each decide it.
+    fn permission(&self, action: AclMessage, log_msg: &str) -> Permission {
+        let shift = Self::shift(action);
+        // The bits carry the whole value: there is nothing else to synchronise with.
+        let bits = self.permissions.load(Ordering::Relaxed) >> shift;
+        if bits & Self::RESOLVED != 0 {
+            return if bits & Self::ALLOW != 0 {
+                Permission::Allow
+            } else {
+                Permission::Deny
+            };
+        }
+        let permission = self.context.action(action, log_msg, &self.key_expr);
+        let bits = match permission {
+            Permission::Allow => Self::RESOLVED | Self::ALLOW,
+            Permission::Deny => Self::RESOLVED,
+        };
+        self.permissions.fetch_or(bits << shift, Ordering::Relaxed);
+        permission
+    }
 }
 
 impl InterceptorTrait for IngressAclEnforcer {
     fn compute_keyexpr_cache(&self, key_expr: &keyexpr) -> Option<Box<dyn Any + Send + Sync>> {
-        tracing::trace!("ACL (ingress): caching permissions for `{}` ...", key_expr);
-        Some(Box::new(Cache {
-            query: self.action(AclMessage::Query, "Query (ingress)", key_expr),
-            reply: self.action(AclMessage::Reply, "Reply (ingress)", key_expr),
-            put: self.action(AclMessage::Put, "Put (ingress)", key_expr),
-            delete: self.action(AclMessage::Delete, "Delete (ingress)", key_expr),
-            declare_subscriber: self.action(
-                AclMessage::DeclareSubscriber,
-                "Declare/Undeclare Subscriber (ingress)",
-                key_expr,
-            ),
-            declare_queryable: self.action(
-                AclMessage::DeclareQueryable,
-                "Declare/Undeclare Queryable (ingress)",
-                key_expr,
-            ),
-            declare_token: self.action(
-                AclMessage::LivelinessToken,
-                "Declare/Undeclare Liveliness Token (ingress)",
-                key_expr,
-            ),
-            query_token: self.action(
-                AclMessage::LivelinessQuery,
-                "Liveliness Query (ingress)",
-                key_expr,
-            ),
-            declare_liveliness_subscriber: self.action(
-                AclMessage::DeclareLivelinessSubscriber,
-                "Declare Liveliness Subscriber (ingress)",
-                key_expr,
-            ),
-        }))
+        Some(Box::new(Cache::new(&self.context, key_expr)))
     }
 
     fn intercept(&self, msg: &mut NetworkMessageMut, ctx: &mut dyn InterceptorContext) -> bool {
@@ -923,38 +966,7 @@ impl InterceptorTrait for IngressAclEnforcer {
 
 impl InterceptorTrait for EgressAclEnforcer {
     fn compute_keyexpr_cache(&self, key_expr: &keyexpr) -> Option<Box<dyn Any + Send + Sync>> {
-        tracing::trace!("ACL (egress): caching permissions for `{}` ...", key_expr);
-        Some(Box::new(Cache {
-            query: self.action(AclMessage::Query, "Query (egress)", key_expr),
-            reply: self.action(AclMessage::Reply, "Reply (egress)", key_expr),
-            put: self.action(AclMessage::Put, "Put (egress)", key_expr),
-            delete: self.action(AclMessage::Delete, "Delete (egress)", key_expr),
-            declare_subscriber: self.action(
-                AclMessage::DeclareSubscriber,
-                "Declare/Undeclare Subscriber (egress)",
-                key_expr,
-            ),
-            declare_queryable: self.action(
-                AclMessage::DeclareQueryable,
-                "Declare/Undeclare Queryable (egress)",
-                key_expr,
-            ),
-            declare_token: self.action(
-                AclMessage::LivelinessToken,
-                "Declare/Undeclare Liveliness Token (egress)",
-                key_expr,
-            ),
-            query_token: self.action(
-                AclMessage::LivelinessQuery,
-                "Liveliness Query (egress)",
-                key_expr,
-            ),
-            declare_liveliness_subscriber: self.action(
-                AclMessage::DeclareLivelinessSubscriber,
-                "Declare Liveliness Subscriber (egress)",
-                key_expr,
-            ),
-        }))
+        Some(Box::new(Cache::new(&self.context, key_expr)))
     }
 
     fn intercept(&self, msg: &mut NetworkMessageMut, ctx: &mut dyn InterceptorContext) -> bool {
@@ -1022,7 +1034,7 @@ pub trait AclActionMethods {
     }
 }
 
-impl AclActionMethods for EgressAclEnforcer {
+impl AclActionMethods for AclContext {
     fn policy_enforcer(&self) -> &PolicyEnforcer {
         &self.policy_enforcer
     }
@@ -1032,7 +1044,7 @@ impl AclActionMethods for EgressAclEnforcer {
     }
 
     fn flow(&self) -> InterceptorFlow {
-        InterceptorFlow::Egress
+        self.flow
     }
 
     fn authn_ids(&self) -> &Vec<AuthSubject> {
@@ -1040,20 +1052,5 @@ impl AclActionMethods for EgressAclEnforcer {
     }
 }
 
-impl AclActionMethods for IngressAclEnforcer {
-    fn policy_enforcer(&self) -> &PolicyEnforcer {
-        &self.policy_enforcer
-    }
-
-    fn zid(&self) -> &ZenohIdProto {
-        &self.zid
-    }
-
-    fn flow(&self) -> InterceptorFlow {
-        InterceptorFlow::Ingress
-    }
-
-    fn authn_ids(&self) -> &Vec<AuthSubject> {
-        &self.subject
-    }
-}
+#[cfg(test)]
+mod tests;

@@ -264,6 +264,9 @@ pub struct PolicyEnforcer {
     pub(crate) subject_store: SubjectStore,
     pub(crate) policy_map: PolicyMap,
     pub(crate) interface_enabled: InterfaceEnabled,
+    /// The number of calls of [`PolicyEnforcer::policy_decision_point`].
+    #[cfg(test)]
+    pub(crate) decisions: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +283,8 @@ impl PolicyEnforcer {
             subject_store: SubjectStore::default(),
             policy_map: PolicyMap::default(),
             interface_enabled: InterfaceEnabled::default(),
+            #[cfg(test)]
+            decisions: Default::default(),
         }
     }
 
@@ -595,6 +600,9 @@ impl PolicyEnforcer {
         message: AclMessage,
         key_expr: &keyexpr,
     ) -> ZResult<Permission> {
+        #[cfg(test)]
+        self.decisions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let policy_map = &self.policy_map;
         if policy_map.is_empty() {
             return Ok(self.default_permission);

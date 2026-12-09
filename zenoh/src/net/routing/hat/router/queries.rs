@@ -380,6 +380,23 @@ impl HatQueriesTrait for Hat {
             );
         }
 
+        // NOTE(leaf): the gateway is a destination of unknown content, not a queryable: it is
+        // kept by `All` and `AllComplete`, and never preferred by `BestMatching`.
+        if let Some((face, source)) = self.default_route_face(tables, key_expr, src_region, node_id)
+        {
+            tracing::debug!(dst = %face, dst.is_default_gateway = true);
+            let wire_expr = expr.get_best_key(face.id);
+            route.push(QueryTargetQabl {
+                dir: Direction {
+                    dst_face: face.clone(),
+                    wire_expr: wire_expr.to_owned(),
+                    node_id: source,
+                },
+                info: None,
+                region: self.region,
+            });
+        }
+
         route.sort_by_key(|qabl| qabl.info.map_or(u16::MAX, |i| i.distance));
         Arc::new(route)
     }
@@ -443,7 +460,14 @@ impl HatQueriesTrait for Hat {
 
         let new_info = self.remote_queryables_of(ctx.tables, &res);
 
-        if new_info.is_none() {
+        // NOTE: the queryable of this router itself, if any, is still there: the resource stays
+        // listed with it, or the routers that join later are not sent it (see
+        // `Hat::queries_tree_change`).
+        let listed = !self.res_hat(&res).router_qabls.is_empty();
+        // Before the fix, the resource was only kept for the queryables of other routers.
+        #[cfg(test)]
+        let listed = listed && (new_info.is_some() || !self.without_queryable_list_fix);
+        if !listed {
             self.router_qabls.retain(|r| !Arc::ptr_eq(r, &res));
         }
 
