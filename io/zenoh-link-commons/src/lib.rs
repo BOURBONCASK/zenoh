@@ -22,6 +22,7 @@ extern crate alloc;
 mod dscp;
 mod listener;
 mod multicast;
+mod outbound;
 #[cfg(feature = "quic")]
 pub mod quic;
 pub mod tcp;
@@ -37,6 +38,7 @@ use async_trait::async_trait;
 pub use dscp::*;
 pub use listener::*;
 pub use multicast::*;
+pub use outbound::{in_tx_runtime, with_tx_runtime};
 use serde::Serialize;
 pub use unicast::*;
 use zenoh_protocol::{
