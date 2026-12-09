@@ -40,6 +40,8 @@ pub(crate) type TransportError = (zenoh_result::Error, Arc<dyn TransportUnicastT
 pub(crate) enum InitTransportError {
     Link(Box<LinkError>),
     Transport(TransportError),
+    /// The transport is closed already.
+    Closed(zenoh_result::Error),
 }
 
 pub(crate) type AddLinkResult<'a> = Result<
@@ -72,6 +74,7 @@ pub(crate) trait TransportUnicastTrait: Send + Sync {
     async fn get_status(&self) -> AsyncMutexGuard<'_, TransportStatus>;
     fn get_zid(&self) -> ZenohIdProto;
     fn get_whatami(&self) -> WhatAmI;
+    fn get_local_whatami(&self) -> WhatAmI;
     fn get_callback(&self) -> Option<Arc<dyn TransportPeerEventHandler>>;
     fn get_links(&self) -> Vec<Link>;
     fn get_auth_ids(&self) -> super::authentication::TransportAuthId;

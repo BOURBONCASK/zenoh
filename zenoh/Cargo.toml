@@ -105,7 +105,12 @@ rand = { workspace = true, features = ["default"] }
 serde = { workspace = true, features = ["default"] }
 serde_json = { workspace = true }
 socket2 = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt",
+  "rt-multi-thread",
+  "time",
+] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 uhlc = { workspace = true, features = ["default"] }

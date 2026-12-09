@@ -51,8 +51,9 @@ use crate::{
 pub(crate) struct TransportUnicastLowlatency {
     // Transport Manager
     pub(super) manager: TransportManager,
-    // Transport config
-    pub(super) config: TransportConfigUnicast,
+    // Transport config, shared by every clone of this transport: its address identifies the
+    // transport in the manager, see `delete`.
+    pub(super) config: Arc<TransportConfigUnicast>,
     // The link associated to the transport
     pub(super) link: Arc<RwLock<Option<TransportLinkUnicast>>>,
     // The callback
@@ -82,7 +83,7 @@ impl TransportUnicastLowlatency {
     ) -> Arc<dyn TransportUnicastTrait> {
         Arc::new(TransportUnicastLowlatency {
             manager,
-            config,
+            config: Arc::new(config),
             link: Arc::new(RwLock::new(None)),
             callback: Arc::new(SyncRwLock::new(None)),
             status: Arc::new(AsyncMutex::new(TransportStatus::Uninitialized)),
@@ -126,10 +127,20 @@ impl TransportUnicastLowlatency {
             self.manager.config.zid,
             self.config.zid
         );
+        // Tell the callback at once that this transport is going away: everything awaited
+        // below may take time.
+        let callback = zread!(self.callback).clone();
+        if let Some(cb) = callback {
+            cb.closing();
+        }
+
         // Mark the transport as no longer alive and keep the lock
         // to avoid concurrent new_transport and closing/closed notifications
         let mut status_guard = self.get_status().await;
         *status_guard = TransportStatus::Closed;
+
+        #[cfg(feature = "test")]
+        crate::unicast::test_helpers::deletion_gate(&self.manager.config.zid).await;
 
         // Close and drop the link
         self.token.cancel();
@@ -148,7 +159,12 @@ impl TransportUnicastLowlatency {
         // We also drop the status_guard, to avoid deadlock due to different lock acquisition order in init_existing_transport unicast.
         // The lock is no longer needed at this point, as we have already marked the transport as not alive and taken the callback to notify it of the closure.
         drop(status_guard);
-        let _ = self.manager.del_transport_unicast(&self.config.zid).await;
+        #[cfg(feature = "test")]
+        crate::unicast::test_helpers::unregistration_gate(&self.manager.config.zid).await;
+        // The deletion may run on any clone of this transport (the tasks of the link hold
+        // clones), and more than once: unregister this transport only, not a newer one with
+        // the same peer.
+        let _ = self.manager.del_this_transport_unicast(&self.config).await;
         Ok(())
     }
 
@@ -231,6 +247,10 @@ impl TransportUnicastTrait for TransportUnicastLowlatency {
 
     fn get_bound(&self) -> Option<Bound> {
         self.config.bound
+    }
+
+    fn get_local_whatami(&self) -> WhatAmI {
+        self.config.local_whatami
     }
 
     fn get_callback(&self) -> Option<Arc<dyn TransportPeerEventHandler>> {
