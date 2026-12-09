@@ -131,16 +131,13 @@ async fn topology(uplink_protocol: &str, zid_prefix: &str) -> Topology {
     topology_with(cloud, |bridge| bridge.gateway(gateway), zid_prefix).await
 }
 
-/// The same topology, with a cloud router and a bridge that the caller configures.
-async fn topology_with(
-    cloud: Node,
-    bridge: impl FnOnce(Node) -> Node,
-    zid_prefix: &str,
-) -> Topology {
-    let zid = |n: u8| format!("{zid_prefix}{n:02x}");
-    let cloud = ztimeout!(cloud.listen("tcp/127.0.0.1:0").open());
-    // the south link is a unix socket: its protocol tells it apart from the uplink
-    let south_ep = format!(
+/// Opens the south router of a robot, listening for its south link, and returns it with the
+/// endpoint to connect to. The south link must not use the protocol of the uplink (`tcp`),
+/// because the uplink is chosen by protocol: it is a unix socket where there are unix sockets,
+/// and a WebSocket on the loopback address elsewhere (Windows).
+#[cfg(all(feature = "transport_unixsock-stream", target_family = "unix"))]
+async fn south_router(node: Node, zid_prefix: &str) -> (Session, String) {
+    let endpoint = format!(
         "unixsock-stream/{}",
         std::env::temp_dir()
             .join(format!(
@@ -149,7 +146,30 @@ async fn topology_with(
             ))
             .display()
     );
-    let south = ztimeout!(Node::new(Router, &zid(3)).listen(&south_ep).open());
+    (ztimeout!(node.listen(&endpoint).open()), endpoint)
+}
+
+/// See the unix version above. The port is chosen before the router opens: the session lists
+/// no locator for a WebSocket listener on the loopback address.
+#[cfg(not(all(feature = "transport_unixsock-stream", target_family = "unix")))]
+async fn south_router(node: Node, _zid_prefix: &str) -> (Session, String) {
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .unwrap()
+        .port();
+    let endpoint = format!("ws/127.0.0.1:{port}");
+    (ztimeout!(node.listen(&endpoint).open()), endpoint)
+}
+
+/// The same topology, with a cloud router and a bridge that the caller configures.
+async fn topology_with(
+    cloud: Node,
+    bridge: impl FnOnce(Node) -> Node,
+    zid_prefix: &str,
+) -> Topology {
+    let zid = |n: u8| format!("{zid_prefix}{n:02x}");
+    let cloud = ztimeout!(cloud.listen("tcp/127.0.0.1:0").open());
+    let (south, south_ep) = south_router(Node::new(Router, &zid(3)), zid_prefix).await;
     let bridge = ztimeout!(bridge(
         Node::new(Router, &zid(2))
             .region("bridge")
@@ -1141,20 +1161,11 @@ async fn robot_of_two_clouds_with(
     configure: impl FnOnce(Node) -> Node,
 ) -> RobotOfTwoClouds {
     let zid = |n: u8| format!("{zid_prefix}{n:02x}");
-    let south_ep = format!(
-        "unixsock-stream/{}",
-        std::env::temp_dir()
-            .join(format!(
-                "zenoh-leaf-{zid_prefix}-{}.sock",
-                std::process::id()
-            ))
-            .display()
-    );
     let endpoints = [
         format!("tcp/127.0.0.1:{}", ports.0),
         format!("tcp/127.0.0.1:{}", ports.1),
     ];
-    let south = ztimeout!(Node::new(Router, &zid(3)).listen(&south_ep).open());
+    let (south, south_ep) = south_router(Node::new(Router, &zid(3)), zid_prefix).await;
     let bridge = ztimeout!(configure(
         Node::new(Router, &zid(2))
             .region("bridge")
@@ -1817,19 +1828,11 @@ async fn robot(cloud: &Session, name: &str, zid_prefix: &str, default_route: boo
     } else {
         String::new()
     };
-    let south_ep = format!(
-        "unixsock-stream/{}",
-        std::env::temp_dir()
-            .join(format!(
-                "zenoh-leaf-{zid_prefix}-{}.sock",
-                std::process::id()
-            ))
-            .display()
-    );
-    let south = ztimeout!(Node::new(Router, &zid(3))
-        .listen(&south_ep)
-        .gateway(format!(r#"{{ north: {{ {default_route} }} }}"#))
-        .open());
+    let (south, south_ep) = south_router(
+        Node::new(Router, &zid(3)).gateway(format!(r#"{{ north: {{ {default_route} }} }}"#)),
+        zid_prefix,
+    )
+    .await;
     let bridge = ztimeout!(Node::new(Router, &zid(2))
         .endpoints("tcp/127.0.0.1:0", &[&south_ep, loc!(cloud)])
         .gateway(format!(
