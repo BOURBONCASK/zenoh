@@ -274,6 +274,7 @@ impl HatQueriesTrait for Hat {
         {
             get_mut_unchecked(ctx).qabl = None;
         }
+        Resource::remove_unused_face_ctx(&mut res, ctx.src_face);
 
         LastUnregistered { res }
     }

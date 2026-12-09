@@ -23,6 +23,7 @@
 //! face.
 
 mod adminspace;
+mod closed_face;
 mod declare;
 mod expr_id;
 mod forwarding;
@@ -829,8 +830,9 @@ impl HarnessBuilder {
         }
     }
 
-    /// Set the value at `key` of the runtime config, in JSON5 (e.g. `routing/interests/timeout`).
-    /// Only meaningful when [`start_runtime`](Self::start_runtime) is `true`.
+    /// Set the value at `key` of the gateway's config, in JSON5 (e.g. `routing/interests/timeout`).
+    /// With a runtime, it is applied after the `gateway` section and the settings that remove the
+    /// runtime's side effects.
     pub(crate) fn config(mut self, key: &str, value: &str) -> Self {
         self.config.push((key.to_string(), value.to_string()));
         self
@@ -945,6 +947,9 @@ impl HarnessBuilder {
                 config.set_id(Some(zid)).unwrap();
             }
             config.set_mode(Some(self.mode)).unwrap();
+            for (key, value) in &self.config {
+                config.insert_json5(key, value).unwrap();
+            }
             let gateway = GatewayBuilder::new(&config)
                 .subregions(self.subregions)
                 .disable_async_tree_computation(true)

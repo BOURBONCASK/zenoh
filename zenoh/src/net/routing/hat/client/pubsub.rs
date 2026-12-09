@@ -255,6 +255,7 @@ impl HatPubSubTrait for Hat {
         {
             get_mut_unchecked(ctx).subs = None;
         }
+        Resource::remove_unused_face_ctx(&mut res, ctx.src_face);
 
         Some(res)
     }

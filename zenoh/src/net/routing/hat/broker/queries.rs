@@ -416,6 +416,7 @@ impl HatQueriesTrait for Hat {
         } else {
             get_mut_unchecked(face_ctx).qabl = new_face_info;
         }
+        Resource::remove_unused_face_ctx(&mut res, ctx.src_face);
 
         let other_info = self
             .owned_face_contexts(&res)
