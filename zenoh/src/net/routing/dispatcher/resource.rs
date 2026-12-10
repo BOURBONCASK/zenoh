@@ -680,6 +680,21 @@ impl Resource {
         Self::reclaim_expr_ids(&mut root);
     }
 
+    /// Like `Resource::clean`, without the examination of candidates. For callers that clean
+    /// many resources under one hold of the write lock (a face close, the removal of routers):
+    /// they run one turn at the end with `Resource::examine_expr_id_candidates`, so that no
+    /// hold of the lock releases more than `EXPR_ID_RECLAIM_BUDGET` candidates.
+    pub(crate) fn clean_without_examination(res: &mut Arc<Resource>) {
+        Self::clean_inner(res);
+    }
+
+    /// Runs one examination turn on the candidates of the tables `res` belongs to. Requires the
+    /// tables write lock.
+    pub(crate) fn examine_expr_id_candidates(res: &Arc<Resource>) {
+        let mut root = Self::root_of(res).clone();
+        Self::reclaim_expr_ids(&mut root);
+    }
+
     fn clean_inner(res: &mut Arc<Resource>) {
         let mut resclone = res.clone();
         let mutres = get_mut_unchecked(&mut resclone);
