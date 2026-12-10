@@ -694,21 +694,35 @@ impl Resource {
         }
     }
 
-    /// Queues `res` for id release when the ids this node declared for it to its faces are its
-    /// only remaining holders besides the caller, `clean`'s clone and the parent.
+    /// Whether `res` has a holder whose removal calls `clean` on it: a child, an id a peer
+    /// declared for it, or an entity declared on one of its faces.
+    fn has_declared_holder(res: &Resource) -> bool {
+        !res.children.is_empty()
+            || res.face_ctxs.values().any(|ctx| {
+                ctx.remote_expr_id.is_some()
+                    || ctx.subs.is_some()
+                    || ctx.qabl.is_some()
+                    || ctx.token
+            })
+    }
+
+    /// Queues `res` for id release when it has ids this node declared to its faces and no
+    /// declared holder.
+    ///
+    /// Other holders are not counted here: one that is only passing through (a routed query, a
+    /// key interest, the other mappings of a closing face) can be gone without a later `clean`,
+    /// so the examination counts them instead and looks again while they remain.
     ///
     /// The ids stay valid in both directions until the release; the routes cached for `res` are
     /// cleared so that any further use selects an id again and marks it used.
     fn queue_expr_id_candidate(res: &mut Arc<Resource>) {
-        if res.expr_id_candidate {
-            return;
-        }
-        let mapped = res
-            .face_ctxs
-            .values()
-            .filter(|ctx| ctx.local_expr_id.is_some())
-            .count();
-        if mapped == 0 || Arc::strong_count(res) > 3 + mapped {
+        if res.expr_id_candidate
+            || res
+                .face_ctxs
+                .values()
+                .all(|ctx| ctx.local_expr_id.is_none())
+            || Self::has_declared_holder(res)
+        {
             return;
         }
         let mut root = Self::root_of(res).clone();
@@ -779,13 +793,8 @@ impl Resource {
             .values()
             .filter_map(|ctx| ctx.local_expr_id.map(|id| (ctx.face.clone(), id)))
             .collect();
-        // a child or an id the peer declared: removing it calls `clean`, which queues `res` again
-        let held = !res.children.is_empty()
-            || res
-                .face_ctxs
-                .values()
-                .any(|ctx| ctx.remote_expr_id.is_some());
-        if mapped.is_empty() || held {
+        // removing a declared holder calls `clean`, which queues `res` again
+        if mapped.is_empty() || Self::has_declared_holder(res) {
             return CandidateVerdict::Drop;
         }
         if res.expr_id_used.load(Ordering::Relaxed) {
@@ -795,7 +804,8 @@ impl Resource {
             return CandidateVerdict::Requeue;
         }
         // held by this function, the parent and the mappings; anything more is a holder whose
-        // removal may not call `clean` (an entity, an interest, a message in flight): look again
+        // removal may not call `clean` (a routed query, an interest, a mapping of a closing
+        // face): look again
         if Arc::strong_count(res) > 2 + mapped.len() {
             return CandidateVerdict::Requeue;
         }
