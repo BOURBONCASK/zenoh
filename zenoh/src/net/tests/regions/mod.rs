@@ -28,6 +28,7 @@ mod declare;
 mod expr_id;
 mod forwarding;
 mod interest;
+mod leaf_routers;
 mod nodeidx_reuse;
 mod oam;
 
@@ -555,6 +556,33 @@ impl MockFace {
         });
     }
 
+    /// Answer the request `rid` that this face received: one `Put` reply on `wire_expr`.
+    pub(crate) fn reply(&self, rid: RequestId, wire_expr: impl Into<WireExpr<'static>>) {
+        use zenoh_protocol::zenoh::{ConsolidationMode, Reply, ResponseBody};
+        self.face.send_response(&mut Response {
+            rid,
+            wire_expr: wire_expr.into(),
+            payload: ResponseBody::Reply(Reply {
+                consolidation: ConsolidationMode::DEFAULT,
+                ext_unknown: vec![],
+                payload: PushBody::Put(Put::default()),
+            }),
+            ext_qos: ext::QoSType::DEFAULT,
+            ext_tstamp: None,
+            ext_respid: None,
+            ext_ts_stack: None,
+        });
+    }
+
+    /// Close the request `rid` that this face received.
+    pub(crate) fn reply_final(&self, rid: RequestId) {
+        self.face.send_response_final(&mut ResponseFinal {
+            rid,
+            ext_qos: ext::QoSType::DEFAULT,
+            ext_tstamp: None,
+        });
+    }
+
     /// Inject a `Delete` publication (tombstone) into the gateway.
     pub(crate) fn delete(&self, wire_expr: impl Into<WireExpr<'static>>) {
         use zenoh_protocol::zenoh::{Del, PushBody};
@@ -996,7 +1024,7 @@ impl Harness {
         self.with_router_hats(|hat, tables| hat.compute_trees_now(tables));
     }
 
-    fn with_router_hats(&self, mut f: impl FnMut(&mut RouterHat, &mut TablesData)) {
+    pub(crate) fn with_router_hats(&self, mut f: impl FnMut(&mut RouterHat, &mut TablesData)) {
         let mut guard = self.gateway.tables.tables.write().unwrap();
         let tables = &mut *guard;
         for hat in tables.hats.values_mut() {

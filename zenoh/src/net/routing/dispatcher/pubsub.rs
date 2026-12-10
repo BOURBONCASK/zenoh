@@ -28,14 +28,17 @@ use super::{
 };
 #[cfg(feature = "unstable")]
 use crate::api::timestamp_stack::push_ts_interception;
-use crate::net::routing::{
-    dispatcher::{
-        face::Face,
-        local_resources::{LocalResourceInfoTrait, LocalResources},
-        tables::InterRegionFilter,
+use crate::net::{
+    protocol::network::LeafDataDrop,
+    routing::{
+        dispatcher::{
+            face::Face,
+            local_resources::{LocalResourceInfoTrait, LocalResources},
+            tables::InterRegionFilter,
+        },
+        gateway::{get_or_set_route, node_id_as_source, Direction, RouteBuilder},
+        hat::{DispatcherContext, SendDeclare},
     },
-    gateway::{get_or_set_route, node_id_as_source, Direction, RouteBuilder},
-    hat::{DispatcherContext, SendDeclare},
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -56,6 +59,9 @@ impl Face {
         node_id: NodeId,
         send_declare: &mut SendDeclare,
     ) {
+        if !self.admits_origin(node_id, "subscriber") {
+            return;
+        }
         self.with_mapped_expr(expr, |tables, mut res| {
             let hats = &mut tables.hats;
             let region = self.state.region;
@@ -96,6 +102,9 @@ impl Face {
         node_id: NodeId,
         send_declare: &mut SendDeclare,
     ) {
+        if !self.admits_origin(node_id, "subscriber") {
+            return;
+        }
         self.with_mapped_nullable_expr(expr, /* make_if_unknown */ false, |tables, res| {
             let region = self.state.region;
 
@@ -240,6 +249,17 @@ pub fn route_data(
 ) {
     let rtables = zread!(tables_ref.tables);
     let tables = &*rtables;
+    // A leaf router's face: only what the leaf itself sourced is routed (the generic path would
+    // treat an unknown source as this router's own data).
+    if src_face.leaf
+        && !tables.hats[src_face.region].admits_data_origin(
+            src_face,
+            msg.ext_nodeid.node_id,
+            LeafDataDrop::Push,
+        )
+    {
+        return;
+    }
     let Some(prefix) =
         rtables
             .data

@@ -209,6 +209,9 @@ pub struct FaceState {
     pub(crate) hats: RegionMap<Box<dyn Any + Send + Sync>>,
     pub(crate) task_controller: TaskController,
     pub(crate) is_local: bool,
+    /// Whether this face is owned by a hat of leaf routers (`gateway.south[].leaf_routers`):
+    /// the sources of what it receives are then checked. Set at construction, never changed.
+    pub(crate) leaf: bool,
     #[cfg(feature = "stats")]
     pub(crate) stats: Option<zenoh_stats::TransportStats>,
 }
@@ -244,9 +247,15 @@ impl FaceStateBuilder {
             hats,
             task_controller: TaskController::default(),
             is_local: false,
+            leaf: false,
             #[cfg(feature = "stats")]
             stats: None,
         })
+    }
+
+    pub(crate) fn leaf(mut self, leaf: bool) -> Self {
+        self.0.leaf = leaf;
+        self
     }
 
     pub(crate) fn whatami(mut self, whatami: WhatAmI) -> Self {
@@ -487,6 +496,19 @@ impl fmt::Display for Face {
 }
 
 impl Face {
+    /// For a face of a leaf router: whether a subscriber, queryable or token control sourced at
+    /// `node_id` is admitted. Checked before its expression is resolved, so that a rejected
+    /// control creates no resource and is counted whatever else is wrong with it. Must be called
+    /// under the control lock, like the control it checks. Faces of other hats: always true,
+    /// without taking any lock.
+    pub(crate) fn admits_origin(&self, node_id: super::resource::NodeId, kind: &str) -> bool {
+        if !self.state.leaf {
+            return true;
+        }
+        let mut wtables = zwrite!(self.tables.tables);
+        wtables.hats[self.state.region].admits_declaration_origin(&self.state, node_id, kind)
+    }
+
     pub fn downgrade(&self) -> WeakFace {
         WeakFace {
             tables: Arc::downgrade(&self.tables),

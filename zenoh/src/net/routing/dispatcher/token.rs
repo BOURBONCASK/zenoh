@@ -53,6 +53,9 @@ impl Face {
             return;
         }
 
+        if !self.admits_origin(node_id, "token") {
+            return;
+        }
         self.with_mapped_expr(expr, |tables, res| {
             let region = self.state.region;
 
@@ -131,6 +134,9 @@ impl Face {
     ) {
         // TODO: here we create a Resource that will immediately be removed after treatment, this
         // could be improved
+        if !self.admits_origin(node_id, "token") {
+            return;
+        }
         self.with_mapped_nullable_expr(
             &expr.wire_expr,
             /* make_if_unknown */ true,
