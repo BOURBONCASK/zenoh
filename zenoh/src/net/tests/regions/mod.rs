@@ -25,6 +25,7 @@
 mod adminspace;
 mod declare;
 mod expr_id;
+mod expr_id_reclaim;
 mod forwarding;
 mod interest;
 mod nodeidx_reuse;
