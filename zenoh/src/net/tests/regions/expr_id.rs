@@ -11,7 +11,11 @@
 // Contributors:
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use zenoh_core::{zread, zwrite};
 use zenoh_protocol::{
@@ -24,7 +28,10 @@ use zenoh_protocol::{
 use zenoh_sync::get_mut_unchecked;
 
 use super::{try_init_tracing_subscriber, FaceDef, Harness, HarnessBuilder, Message, MockFace};
-use crate::net::primitives::Primitives;
+use crate::net::{
+    primitives::Primitives,
+    routing::dispatcher::resource::{Resource, EXPR_ID_MIN_AGE},
+};
 
 /// A peer gateway with one local session and one face towards a router, the shape of a
 /// ROS 2 process running rmw_zenoh in peer mode next to `rmw_zenohd`.
@@ -43,12 +50,52 @@ fn peer_with_router_face() -> (Harness, MockFace, MockFace) {
     (peer, router, session)
 }
 
+/// The root resource of the tables `face` belongs to.
+pub(super) fn root(face: &MockFace) -> Arc<Resource> {
+    zread!(face.face.tables.tables).data.root_res.clone()
+}
+
+/// Moves the tables' clock forward without examining candidates.
+pub(super) fn advance(face: &MockFace, by: Duration) {
+    let mut root = root(face);
+    let _tables = zwrite!(face.face.tables.tables);
+    Resource::advance_expr_id_clock(&mut root, by);
+}
+
+/// Runs one examination turn, as the next `clean` would.
+pub(super) fn reclaim_turn(face: &MockFace) {
+    let mut root = root(face);
+    let _tables = zwrite!(face.face.tables.tables);
+    Resource::reclaim_expr_ids_turn(&mut root);
+}
+
+/// Runs examination turns until the queue stops shrinking.
+pub(super) fn reclaim_all(face: &MockFace) {
+    let mut before = usize::MAX;
+    while candidates(face) < before {
+        before = candidates(face);
+        reclaim_turn(face);
+    }
+}
+
+/// The number of resources waiting in the examination queue.
+pub(super) fn candidates(face: &MockFace) -> usize {
+    let root = root(face);
+    let _tables = zread!(face.face.tables.tables);
+    root.expr_id_reclaim
+        .as_ref()
+        .map_or(0, |reclaim| reclaim.candidates())
+}
+
 /// Take every remaining expr id of `face`, as if 65 535 key expressions were mapped on it.
-fn exhaust_expr_ids(face: &MockFace) {
+pub(super) fn exhaust_expr_ids(face: &MockFace) {
     let mut state = face.face.state.clone();
     let _tables = zwrite!(face.face.tables.tables);
     let ids = &mut get_mut_unchecked(&mut state).local_expr_ids;
-    while ids.allocate(|_| false).is_some() {}
+    while ids
+        .allocate(|_| false, Instant::now(), Duration::ZERO)
+        .is_some()
+    {}
 }
 
 fn local_mappings(face: &MockFace) -> usize {
@@ -91,7 +138,11 @@ fn undeclared_token_keys(face: &MockFace) -> Vec<Option<String>> {
 
 /// Declare then undeclare `cycles` liveliness tokens, each on a key never used before.
 fn churn_tokens(session: &MockFace, cycles: u32) {
-    for i in 0..cycles {
+    churn_tokens_from(session, 0, cycles);
+}
+
+fn churn_tokens_from(session: &MockFace, first: u32, cycles: u32) {
+    for i in first..first + cycles {
         session.declare_token(None, i, format!("churn/k{i:09}/leaf"));
         session.undeclare_token(i);
     }
@@ -102,6 +153,8 @@ fn should_not_keep_expr_ids_of_undeclared_tokens() {
     let (_peer, router, session) = peer_with_router_face();
 
     churn_tokens(&session, 1_000);
+    advance(&router, EXPR_ID_MIN_AGE);
+    reclaim_all(&router);
 
     assert_eq!(local_mappings(&router), 0);
 }
@@ -111,6 +164,8 @@ fn should_send_undeclare_keyexpr_after_the_mapped_token_is_undeclared() {
     let (_peer, router, session) = peer_with_router_face();
 
     churn_tokens(&session, 1);
+    advance(&router, EXPR_ID_MIN_AGE);
+    reclaim_turn(&router);
 
     let mappings = router.recorder().keyexpr_mappings();
     let id = mappings[0].0;
@@ -139,16 +194,33 @@ fn should_not_reuse_a_released_expr_id_for_the_next_declaration() {
 fn should_keep_routing_declarations_after_more_than_u16_max_churn_cycles() {
     let (_peer, router, session) = peer_with_router_face();
 
-    churn_tokens(&session, u16::MAX as u32 + 1_000);
+    // more cycles than ids, with time for releases and reuse in between
+    for chunk in 0..67 {
+        churn_tokens_from(&session, chunk * 1_000, 1_000);
+        advance(&router, EXPR_ID_MIN_AGE);
+        reclaim_all(&router);
+    }
 
-    assert_eq!(router.recorder().tokens().len(), u16::MAX as usize + 1_000);
+    assert_eq!(router.recorder().tokens().len(), 67_000);
 }
 
 #[test]
 fn should_undeclare_an_expr_id_before_declaring_it_again() {
     let (_peer, router, session) = peer_with_router_face();
 
-    churn_tokens(&session, u16::MAX as u32 + 1_000);
+    // more ids than exist, with time for releases and reuse in between
+    for chunk in 0..70 {
+        churn_tokens_from(&session, chunk * 1_000, 1_000);
+        advance(&router, EXPR_ID_MIN_AGE);
+        reclaim_all(&router);
+    }
+    let declared = router
+        .recorder()
+        .keyexpr_mappings()
+        .iter()
+        .filter(|(_, expr)| expr.is_some())
+        .count();
+    assert!(declared > u16::MAX as usize, "the test must reuse ids");
 
     let mut live: HashMap<ExprId, bool> = HashMap::new();
     for (id, expr) in router.recorder().keyexpr_mappings() {
@@ -180,6 +252,9 @@ fn should_map_new_keys_again_once_an_expr_id_is_released() {
     session.declare_token(None, 0, "live/first/leaf");
     exhaust_expr_ids(&router);
     session.undeclare_token(0);
+    advance(&router, EXPR_ID_MIN_AGE);
+    reclaim_turn(&router); // releases the id
+    advance(&router, EXPR_ID_MIN_AGE); // and lets it age
 
     session.declare_token(None, 1, "live/second/leaf");
 
@@ -195,6 +270,7 @@ fn should_not_send_undeclare_keyexpr_to_a_closing_face() {
     router.declare_subscriber(None, 0, "a/b/c");
     session.undeclare_token(0);
     session.undeclare_token(1);
+    advance(&router, EXPR_ID_MIN_AGE); // the close's cleanups find the candidates due
     router.recorder().clear();
 
     router.face.send_close();
