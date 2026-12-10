@@ -326,6 +326,9 @@ impl Face {
 
             if msg.mode.is_future() {
                 hats[region].register_interest(ctx.reborrow(), msg, res);
+            } else if let Some(mut res) = res {
+                // Nothing keeps a current interest's key: queue an id that forwarding it allocated.
+                Resource::clean(&mut res);
             }
 
             if let RouteInterestResult::ResolvedCurrentInterest = route_interest_res {
@@ -370,6 +373,11 @@ impl Face {
         };
 
         hats[Region::North].route_interest_final(ctx, msg, &remote_interest);
+
+        // The interest no longer holds its key: queue an id that forwarding it allocated.
+        if let Some(mut res) = remote_interest.res {
+            Resource::clean(&mut res);
+        }
     }
 
     #[tracing::instrument(level = "debug", skip(self, wtables, _node_id, send_declare), ret)]
