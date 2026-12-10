@@ -190,16 +190,27 @@ fn should_not_reuse_a_released_expr_id_for_the_next_declaration() {
     assert_ne!(declared[0], declared[1]);
 }
 
+/// Keys churned per round by the two tests below. Each round's keys are released together after
+/// one minimum age, so up to this many released keys wait as siblings, and every declaration
+/// pays for them: 1 000 per round made these tests take 11-19 s instead of 2 s on Linux.
+const CHURN_ROUND: u32 = 100;
+
+/// Churns `cycles` new keys in rounds of `CHURN_ROUND`; after each round the tables' clock
+/// moves by the minimum age and every queued key is released.
+fn churn_in_rounds(session: &MockFace, router: &MockFace, cycles: u32) {
+    for first in (0..cycles).step_by(CHURN_ROUND as usize) {
+        churn_tokens_from(session, first, CHURN_ROUND.min(cycles - first));
+        advance(router, EXPR_ID_MIN_AGE);
+        reclaim_all(router);
+    }
+}
+
 #[test]
 fn should_keep_routing_declarations_after_more_than_u16_max_churn_cycles() {
     let (_peer, router, session) = peer_with_router_face();
 
     // more cycles than ids, with time for releases and reuse in between
-    for chunk in 0..67 {
-        churn_tokens_from(&session, chunk * 1_000, 1_000);
-        advance(&router, EXPR_ID_MIN_AGE);
-        reclaim_all(&router);
-    }
+    churn_in_rounds(&session, &router, 67_000);
 
     assert_eq!(router.recorder().tokens().len(), 67_000);
 }
@@ -209,11 +220,7 @@ fn should_undeclare_an_expr_id_before_declaring_it_again() {
     let (_peer, router, session) = peer_with_router_face();
 
     // more ids than exist, with time for releases and reuse in between
-    for chunk in 0..70 {
-        churn_tokens_from(&session, chunk * 1_000, 1_000);
-        advance(&router, EXPR_ID_MIN_AGE);
-        reclaim_all(&router);
-    }
+    churn_in_rounds(&session, &router, 70_000);
     let declared = router
         .recorder()
         .keyexpr_mappings()
