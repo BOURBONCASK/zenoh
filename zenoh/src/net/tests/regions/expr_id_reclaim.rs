@@ -24,14 +24,18 @@ use std::{
     time::Duration,
 };
 
+use zenoh_buffers::buffer::SplitBuffer;
 use zenoh_core::zread;
 use zenoh_protocol::{
     core::{Bound, ExprId, Region, WhatAmI, WireExpr, EMPTY_EXPR_ID},
     network::{
-        declare::queryable::ext::QueryableInfoType, response, Mapping, Response, ResponseFinal,
+        declare::queryable::ext::QueryableInfoType,
+        interest::{InterestMode, InterestOptions},
+        response, Mapping, Response, ResponseFinal,
     },
     zenoh::{query::ConsolidationMode, Put, Reply, ResponseBody},
 };
+use zenoh_transport::TransportPeerEventHandler;
 
 use super::{
     expr_id::{advance, candidates, reclaim_all, reclaim_turn, root},
@@ -347,6 +351,99 @@ fn should_look_again_later_while_something_unknown_holds_the_resource() {
     assert_eq!(undeclared_ids(router), vec![id]);
 }
 
+/// Moves the clock past the minimum age, then lets `n` unrelated keys come and go on `session`:
+/// each removal runs one `clean`, which examines the due candidates as any later cleanup would.
+fn age_then_unrelated_cleanups(session: &MockFace, n: u32) {
+    advance(session, EXPR_ID_MIN_AGE);
+    for i in 0..n {
+        session.declare_token(None, 1_000 + i, format!("unrelated/{i}"));
+        session.undeclare_token(1_000 + i);
+    }
+}
+
+#[test]
+fn should_release_an_id_whose_resource_was_still_held_when_its_last_declared_holder_left() {
+    let (_peer, routers, session) = peer_with_router_faces(1);
+    let router = &routers[0];
+    session.declare_token(None, 0, "a/b");
+    let id = local_id(router, "a/b").unwrap();
+    let in_flight = resource(router, "a/b"); // e.g. a routed query still holding its prefix
+
+    session.undeclare_token(0);
+    drop(in_flight); // no `clean` follows
+    age_then_unrelated_cleanups(&session, 2);
+    age_then_unrelated_cleanups(&session, 2);
+
+    assert!(undeclared_ids(router).contains(&id));
+    assert_eq!(local_id(router, "a/b"), None);
+}
+
+/// A face of a client attached to `router`.
+fn client_face(router: &Harness) -> MockFace {
+    router.new_face(
+        FaceDef::default()
+            .mode(WhatAmI::Client)
+            .region(Region::default_south(WhatAmI::Client)),
+    )
+}
+
+#[test]
+fn should_release_an_id_whose_resource_a_key_interest_held_until_its_final() {
+    try_init_tracing_subscriber();
+    let router = Harness::new_router();
+    let client = client_face(&router);
+    client.interest(
+        1,
+        InterestMode::CurrentFuture,
+        InterestOptions::KEYEXPRS + InterestOptions::TOKENS,
+        "a/b",
+    );
+    let session = router.new_session();
+    session.declare_token(None, 0, "a/b");
+    let id = local_id(&client, "a/b").unwrap();
+
+    session.undeclare_token(0);
+    client.interest(1, InterestMode::Final, InterestOptions::empty(), "a/b"); // no `clean`
+    age_then_unrelated_cleanups(&session, 2);
+    age_then_unrelated_cleanups(&session, 2);
+
+    assert!(undeclared_ids(&client).contains(&id));
+    assert_eq!(local_id(&client, "a/b"), None);
+}
+
+#[test]
+fn should_release_an_id_once_a_closed_face_that_mapped_the_key_twice_is_gone() {
+    try_init_tracing_subscriber();
+    let router = Harness::new_router();
+    let mapped = client_face(&router);
+    mapped.interest(
+        1,
+        InterestMode::Future,
+        InterestOptions::KEYEXPRS + InterestOptions::TOKENS,
+        "a/**",
+    );
+    let other = client_face(&router);
+    other.declare_keyexpr(None, 1, "a/b");
+    other.declare_keyexpr(None, 2, "a/b");
+    let session = router.new_session();
+    map_then_release_holder(&session, "a/b");
+    let id = local_id(&mapped, "a/b").unwrap();
+    age_then_unrelated_cleanups(&session, 2);
+    let while_mapped_by_other = local_id(&mapped, "a/b");
+
+    other
+        .demux
+        .as_ref()
+        .expect("a face of the harness has a DeMux")
+        .closed();
+    age_then_unrelated_cleanups(&session, 2);
+    age_then_unrelated_cleanups(&session, 2);
+
+    assert_eq!(while_mapped_by_other, Some(id));
+    assert!(undeclared_ids(&mapped).contains(&id));
+    assert_eq!(local_id(&mapped, "a/b"), None);
+}
+
 #[test]
 fn should_queue_the_resource_again_once_a_child_that_held_it_is_removed() {
     let (_peer, routers, session) = peer_with_router_faces(1);
@@ -478,4 +575,165 @@ fn limitation_late_receiver_message_after_release_is_dropped_then_misresolved_af
     assert_eq!(after_release, 0);
     let delivered = session.recorder().pushes().pop().unwrap();
     assert_eq!(delivered.wire_expr.suffix, "new/key");
+}
+
+/// A message routed through two routers, each of which declared an id for its key to the next:
+/// the shape of a robot, whose inner router forwards to a bridge router that forwards to the
+/// cloud. Each test lets one hop's Control lane overtake the data sent before it.
+mod chain {
+    use super::*;
+    use crate::net::tests::regions::{Connection, EstablishedConnection};
+
+    const KEY: &str = "rob/x";
+
+    struct Chain {
+        routers: [Harness; 3],
+        /// Router 0 to router 1, and router 1 to router 2.
+        hops: [EstablishedConnection; 2],
+        publisher: MockFace,
+        subscriber: MockFace,
+    }
+
+    fn router() -> Harness {
+        HarnessBuilder::new()
+            .mode(WhatAmI::Router)
+            .subregions([Region::Local])
+            .manual_tree_computation(true)
+            .build()
+    }
+
+    fn connect(a: &Harness, b: &Harness) -> EstablishedConnection {
+        Connection {
+            a,
+            b,
+            a2b: FaceDef::default().mode(WhatAmI::Router),
+            b2a: FaceDef::default().mode(WhatAmI::Router),
+        }
+        .establish()
+    }
+
+    impl Chain {
+        fn new() -> Self {
+            try_init_tracing_subscriber();
+            let routers = [router(), router(), router()];
+            let hops = [
+                connect(&routers[0], &routers[1]),
+                connect(&routers[1], &routers[2]),
+            ];
+            let publisher = routers[0].new_session();
+            let subscriber = routers[2].new_session();
+            let mut chain = Self {
+                routers,
+                hops,
+                publisher,
+                subscriber,
+            };
+            chain.settle();
+            chain.subscriber.declare_subscriber(None, 1, "rob/**");
+            chain.settle();
+            chain
+        }
+
+        /// Forwards every pending message in order and computes the trees until all is quiet.
+        fn settle(&mut self) {
+            for _ in 0..4 {
+                self.hops.iter_mut().for_each(EstablishedConnection::bi_fwd);
+                self.routers.iter().for_each(Harness::compute_trees);
+            }
+            self.hops.iter_mut().for_each(EstablishedConnection::bi_fwd);
+        }
+
+        /// The id router `hop` declared to the next router for [`KEY`], if any.
+        fn id(&self, hop: usize) -> Option<ExprId> {
+            local_id(&self.hops[hop].a2b, KEY)
+        }
+
+        fn delivered(&self) -> Vec<Vec<u8>> {
+            self.subscriber
+                .recorder()
+                .pushes()
+                .into_iter()
+                .map(|p| match p.payload {
+                    zenoh_protocol::zenoh::PushBody::Put(put) => put.payload.contiguous().to_vec(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        }
+
+        /// Puts once on [`KEY`] while a token holds it, then removes the token.
+        fn put_then_drop_holder(&self, payload: u8) {
+            self.publisher.declare_token(None, 1, KEY);
+            // the token reaches both routers, which declare their ids to the next hop
+            self.publisher.put(KEY, vec![payload]);
+            self.publisher.undeclare_token(1);
+        }
+
+        /// Ages the ids on routers 0 and 1, lets an unrelated cleanup examine them on each and
+        /// forwards what follows.
+        fn age_and_settle(&mut self) {
+            for router in &self.routers[..2] {
+                let session = router.new_session();
+                age_then_unrelated_cleanups(&session, 2);
+            }
+            self.settle();
+        }
+    }
+
+    #[test]
+    fn should_deliver_a_put_whose_first_hop_carries_the_release_ahead_of_it() {
+        let mut chain = Chain::new();
+        chain.publisher.declare_token(None, 2, KEY);
+        chain.settle();
+        let ids = [chain.id(0), chain.id(1)];
+
+        chain.publisher.put(KEY, vec![1]);
+        chain.publisher.undeclare_token(2);
+        chain.hops[0].fwd_declares_first();
+        chain.settle();
+
+        assert!(ids.iter().all(Option::is_some), "ids {ids:?}");
+        assert_eq!(chain.delivered(), vec![vec![1]]);
+    }
+
+    #[test]
+    fn should_deliver_a_put_whose_second_hop_carries_the_release_ahead_of_it() {
+        let mut chain = Chain::new();
+        chain.publisher.declare_token(None, 2, KEY);
+        chain.settle();
+        let ids = [chain.id(0), chain.id(1)];
+
+        chain.publisher.put(KEY, vec![1]);
+        chain.publisher.undeclare_token(2);
+        chain.hops[0].fwd(); // the put reaches router 1, then the token's removal
+        chain.hops[1].fwd_declares_first();
+        chain.settle();
+
+        assert!(ids.iter().all(Option::is_some), "ids {ids:?}");
+        assert_eq!(chain.delivered(), vec![vec![1]]);
+    }
+
+    #[test]
+    fn should_release_on_both_hops_after_the_min_age_and_keep_delivering() {
+        let mut chain = Chain::new();
+        chain.put_then_drop_holder(1);
+        chain.settle();
+        let ids = [chain.id(0).unwrap(), chain.id(1).unwrap()];
+
+        // router 1 releases once router 0's release has removed its own declared holder
+        chain.age_and_settle();
+        chain.age_and_settle();
+        let released = [
+            undeclared_ids(&chain.hops[0].a2b),
+            undeclared_ids(&chain.hops[1].a2b),
+        ];
+        chain.put_then_drop_holder(2);
+        chain.hops[0].fwd_declares_first();
+        chain.settle();
+        chain.hops[1].fwd_declares_first();
+        chain.settle();
+
+        assert!(released[0].contains(&ids[0]), "{released:?}");
+        assert!(released[1].contains(&ids[1]), "{released:?}");
+        assert_eq!(chain.delivered(), vec![vec![1], vec![2]]);
+    }
 }

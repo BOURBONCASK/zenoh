@@ -1277,6 +1277,24 @@ impl EstablishedConnection {
         })
     }
 
+    /// Forward all pending messages **from A to B**, declarations first: the order in which a
+    /// faster Control lane can deliver them, ahead of data sent before them.
+    pub(crate) fn fwd_declares_first(&mut self) -> Vec<Message> {
+        let pending = self
+            .a2b
+            .recorder()
+            .with_messages(|msgs| msgs[self.nfwd..].to_vec());
+        self.nfwd += pending.len();
+        let (mut out, others): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|msg| matches!(msg, Message::Declare(_)));
+        out.extend(others);
+        for msg in &out {
+            Self::inject(&self.b2a, msg);
+        }
+        out
+    }
+
     /// Bi-directionally forward all pending messages, i.e. **from A to B and from B to A**.
     pub(crate) fn bi_fwd(&mut self) {
         loop {
