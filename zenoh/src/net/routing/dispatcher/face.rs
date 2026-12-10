@@ -975,11 +975,19 @@ impl Primitives for Face {
             }
         }
 
-        for res in get_mut_unchecked(ctx.src_face).remote_mappings.values_mut() {
-            get_mut_unchecked(res).face_ctxs.remove(&src_fid);
-            Resource::clean_without_examination(res);
+        // One reference per resource: the other ids the closing face declared for the same
+        // resource are dropped before its clean, which can then unlink it.
+        let mut remote_resources = HashMap::new();
+        for res in ctx.src_face.remote_mappings.values() {
+            remote_resources
+                .entry(Arc::as_ptr(res))
+                .or_insert_with(|| res.clone());
         }
         get_mut_unchecked(ctx.src_face).remote_mappings.clear();
+        for mut res in remote_resources.into_values() {
+            get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
+            Resource::clean_without_examination(&mut res);
+        }
 
         for res in local_mappings.values_mut() {
             get_mut_unchecked(res).face_ctxs.remove(&src_fid);
