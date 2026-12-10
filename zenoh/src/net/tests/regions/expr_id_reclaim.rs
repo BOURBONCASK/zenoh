@@ -445,6 +445,88 @@ fn should_release_an_id_once_a_closed_face_that_mapped_the_key_twice_is_gone() {
 }
 
 #[test]
+fn should_release_a_parent_id_once_a_closed_face_that_aliased_its_unmapped_child_twice_is_gone() {
+    try_init_tracing_subscriber();
+    let router = Harness::new_router();
+    let mapped = client_face(&router);
+    mapped.interest(
+        1,
+        InterestMode::Future,
+        InterestOptions::KEYEXPRS + InterestOptions::TOKENS,
+        "a/**",
+    );
+    let other = client_face(&router);
+    let session = router.new_session();
+    session.declare_token(None, 0, "a/b");
+    let id = local_id(&mapped, "a/b").unwrap();
+    other.declare_keyexpr(None, 1, "a/b/c");
+    other.declare_keyexpr(None, 2, "a/b/c");
+    session.undeclare_token(0);
+    age_then_unrelated_cleanups(&session, 2);
+    let while_the_child_exists = local_id(&mapped, "a/b");
+
+    other
+        .demux
+        .as_ref()
+        .expect("a face of the harness has a DeMux")
+        .closed();
+    let child = Resource::get_resource(&root(&session), "a/b/c");
+    age_then_unrelated_cleanups(&session, 2);
+    age_then_unrelated_cleanups(&session, 2);
+
+    // the child had no id of ours: it is unlinked by the close, its parent queued then released
+    assert_eq!(while_the_child_exists, Some(id));
+    assert!(child.is_none());
+    assert_eq!(undeclared_ids(&mapped), vec![id]);
+    assert_eq!(local_id(&mapped, "a/b"), None);
+}
+
+/// A client node and the router face north of it, which records what the client sends.
+fn client_with_north_face() -> (Harness, MockFace, MockFace) {
+    let client = Harness::new_client();
+    let north = client.new_face(
+        FaceDef::default()
+            .region(Region::North)
+            .remote_bound(Bound::South)
+            .mode(WhatAmI::Router),
+    );
+    let session = client.new_session();
+    (client, north, session)
+}
+
+#[test]
+fn should_release_an_id_that_only_a_forwarded_current_interest_allocated() {
+    try_init_tracing_subscriber();
+    let (_client, north, session) = client_with_north_face();
+    session.interest(1, InterestMode::Current, InterestOptions::TOKENS, "x/y");
+    let id = local_id(&north, "x/y").expect("the interest is forwarded with an id");
+
+    age_then_unrelated_cleanups(&session, 2);
+    age_then_unrelated_cleanups(&session, 2);
+
+    assert!(undeclared_ids(&north).contains(&id));
+    assert_eq!(local_id(&north, "x/y"), None);
+}
+
+#[test]
+fn should_release_an_id_that_only_a_forwarded_future_interest_allocated_after_its_final() {
+    try_init_tracing_subscriber();
+    let (_client, north, session) = client_with_north_face();
+    session.interest(1, InterestMode::Future, InterestOptions::TOKENS, "x/y");
+    let id = local_id(&north, "x/y").expect("the interest is forwarded with an id");
+    age_then_unrelated_cleanups(&session, 2);
+    let while_the_interest_lives = local_id(&north, "x/y");
+
+    session.interest(1, InterestMode::Final, InterestOptions::empty(), "x/y");
+    age_then_unrelated_cleanups(&session, 2);
+    age_then_unrelated_cleanups(&session, 2);
+
+    assert_eq!(while_the_interest_lives, Some(id));
+    assert!(undeclared_ids(&north).contains(&id));
+    assert_eq!(local_id(&north, "x/y"), None);
+}
+
+#[test]
 fn should_release_at_most_one_budget_of_candidates_in_a_face_close() {
     try_init_tracing_subscriber();
     let router = Harness::new_router();
