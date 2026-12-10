@@ -340,6 +340,16 @@ mod router_mesh {
         (r0, r1, conn)
     }
 
+    /// Moves `h`'s clock past the minimum age and examines every due candidate.
+    fn age_and_reclaim(h: &Harness) {
+        let mut root = zread!(h.gateway.tables.tables).data.root_res.clone();
+        let _tables = zwrite!(h.gateway.tables.tables);
+        Resource::advance_expr_id_clock(&mut root, EXPR_ID_MIN_AGE);
+        for _ in 0..64 {
+            Resource::reclaim_expr_ids_turn(&mut root);
+        }
+    }
+
     fn weak_resource(h: &Harness, key: &str) -> std::sync::Weak<Resource> {
         Resource::get_resource(zread!(h.gateway.tables.tables).data._get_root(), key)
             .map(|res| Arc::downgrade(&res))
@@ -365,6 +375,12 @@ mod router_mesh {
         s.undeclare_queryable(2);
         s.undeclare_token(3);
         conn.bi_fwd();
+        // let the ids age on both routers; r0's releases reach r1, which may release in turn
+        for _ in 0..2 {
+            age_and_reclaim(r0);
+            age_and_reclaim(r1);
+            conn.bi_fwd();
+        }
         weak.into_iter()
             .flatten()
             .filter(|(_, res)| res.upgrade().is_some())
@@ -395,92 +411,145 @@ mod router_mesh {
         assert_eq!(alive, Vec::<String>::new());
     }
 
-    /// r1 routes `a/b/c` to r0's `a/**` subscriber using r0's id for `a/b` (mapping=Receiver).
-    /// After r0 releases that id, r1 must stop using it.
-    #[test]
-    fn should_keep_delivering_a_child_key_after_its_parent_expr_id_is_released() {
-        let (r0, r1, mut conn) = two_meshed_routers();
-        let wild = r0.new_session();
-        wild.declare_subscriber(None, 1, "a/**");
-        let parent = r0.new_session();
-        parent.declare_subscriber(None, 1, "a/b");
-        let publisher = r1.new_session();
-        publisher.declare_keyexpr(None, 1, "a/b/c");
-        conn.bi_fwd();
-        let put = |n: u8| {
-            publisher.put(
+    /// The id `face`'s router declared to the other router for `key`, first declaration first.
+    fn declared_id(face: &MockFace, key: &str) -> ExprId {
+        face.recorder()
+            .keyexpr_mappings()
+            .into_iter()
+            .find_map(|(id, expr)| (expr.as_deref() == Some(key)).then_some(id))
+            .unwrap_or_else(|| panic!("no id declared for {key}"))
+    }
+
+    /// Ids `face`'s router told the other router to undeclare, in order.
+    fn undeclared(face: &MockFace) -> Vec<ExprId> {
+        face.recorder()
+            .keyexpr_mappings()
+            .into_iter()
+            .filter_map(|(id, expr)| expr.is_none().then_some(id))
+            .collect()
+    }
+
+    /// Whether the router of `face` still maps `id` as declared by the other router.
+    fn remote_mapped(face: &MockFace, id: ExprId) -> bool {
+        let _tables = zread!(face.face.tables.tables);
+        face.face.state.remote_mappings.contains_key(&id)
+    }
+
+    /// Scopes of the pushes r1 sent to r0, in order.
+    fn sent_scopes(conn: &EstablishedConnection) -> Vec<(ExprId, String, Mapping)> {
+        conn.b2a
+            .recorder()
+            .pushes()
+            .into_iter()
+            .map(|p| {
+                let we = p.wire_expr;
+                (we.scope, we.suffix.to_string(), we.mapping)
+            })
+            .collect()
+    }
+
+    /// r0 subscribes to `a/**` and `a/b`; r1 publishes on `a/b/c`, which it routes to r0 with
+    /// r0's id for `a/b` and the suffix `/c` (mapping=Receiver), from a route cached on `a/b/c`.
+    struct ChildKey {
+        r0: Harness,
+        _r1: Harness,
+        conn: EstablishedConnection,
+        wild: MockFace,
+        parent: MockFace,
+        publisher: MockFace,
+        /// r0's id for `a/b`.
+        x: ExprId,
+    }
+
+    impl ChildKey {
+        fn new(exhausted: bool) -> Self {
+            let (r0, r1, mut conn) = two_meshed_routers();
+            let wild = r0.new_session();
+            wild.declare_subscriber(None, 1, "a/**");
+            let parent = r0.new_session();
+            parent.declare_subscriber(None, 1, "a/b");
+            let publisher = r1.new_session();
+            publisher.declare_keyexpr(None, 1, "a/b/c");
+            conn.bi_fwd();
+            if exhausted {
+                // the next id r0 can hand out is one it released
+                exhaust_expr_ids(&conn.a2b);
+            }
+            let x = declared_id(&conn.a2b, "a/b");
+            let mut key = Self {
+                r0,
+                _r1: r1,
+                conn,
+                wild,
+                parent,
+                publisher,
+                x,
+            };
+            key.put(0);
+            assert_eq!(
+                sent_scopes(&key.conn).last(),
+                Some(&(x, "/c".to_string(), Mapping::Receiver)),
+                "r1 should route a/b/c with r0's id for a/b"
+            );
+            key
+        }
+
+        fn put(&mut self, n: u8) {
+            self.publisher.put(
                 WireExpr {
                     scope: 1,
                     suffix: "".into(),
                     mapping: Mapping::Sender,
                 },
                 vec![n],
-            )
-        };
+            );
+            self.conn.bi_fwd();
+        }
 
-        put(0);
-        conn.bi_fwd();
-        assert_eq!(wild.recorder().pushes().len(), 1);
-
-        parent.undeclare_subscriber(1);
-        conn.bi_fwd();
-        put(1);
-        conn.bi_fwd();
-
-        let sent: Vec<_> = conn
-            .b2a
-            .recorder()
-            .pushes()
-            .into_iter()
-            .map(|p| p.wire_expr.to_owned())
-            .collect();
-        let undeclared = conn
-            .a2b
-            .recorder()
-            .keyexpr_mappings()
-            .into_iter()
-            .filter(|(_, e)| e.is_none())
-            .count();
-        assert_eq!(
-            wild.recorder().pushes().len(),
-            2,
-            "r1 sent {sent:?} to r0; r0 sent {undeclared} UndeclareKeyExpr"
-        );
+        /// Removes r0's subscriber of `a/b` and lets r0 release its id once it has aged; r1
+        /// receives exactly that release.
+        fn release_parent_id(&mut self) {
+            self.parent.undeclare_subscriber(1);
+            self.conn.bi_fwd();
+            assert!(remote_mapped(&self.conn.b2a, self.x));
+            age_and_reclaim(&self.r0);
+            self.conn.bi_fwd();
+            assert_eq!(undeclared(&self.conn.a2b), vec![self.x]);
+            assert!(!remote_mapped(&self.conn.b2a, self.x));
+        }
     }
 
-    /// Same as above, once r0 has reused the released id for another key: r1's stale route then
-    /// makes r0 deliver `a/b/c` samples as `z/y/c`.
+    /// After r0 released its id for `a/b` and r1 processed that release, r1 must stop using the
+    /// id in the route it cached for `a/b/c`.
+    #[test]
+    fn should_keep_delivering_a_child_key_after_its_parent_expr_id_is_released() {
+        let mut key = ChildKey::new(false);
+
+        key.release_parent_id();
+        key.put(1);
+
+        let last = sent_scopes(&key.conn).last().cloned().unwrap();
+        assert_ne!((last.0, last.2), (key.x, Mapping::Receiver), "{last:?}");
+        assert_eq!(key.wild.recorder().pushes().len(), 2);
+    }
+
+    /// Same, once r0 has handed the released id to another key: r1's stale route would make r0
+    /// deliver `a/b/c` samples as `z/y/c`.
     #[test]
     fn should_not_deliver_a_child_key_under_the_key_that_reused_its_parent_expr_id() {
-        let (r0, r1, mut conn) = two_meshed_routers();
-        let wild = r0.new_session();
-        wild.declare_subscriber(None, 1, "a/**");
-        let parent = r0.new_session();
-        parent.declare_subscriber(None, 1, "a/b");
-        let publisher = r1.new_session();
-        publisher.declare_keyexpr(None, 1, "a/b/c");
-        conn.bi_fwd();
-        let put = || {
-            publisher.put(
-                WireExpr {
-                    scope: 1,
-                    suffix: "".into(),
-                    mapping: Mapping::Sender,
-                },
-                vec![0],
-            )
-        };
-        put();
-        conn.bi_fwd();
-        assert_eq!(wild.recorder().pushes().len(), 1);
+        let mut key = ChildKey::new(true);
 
-        exhaust_expr_ids(&conn.a2b);
-        parent.undeclare_subscriber(1);
-        let victim = r0.new_session();
+        key.release_parent_id();
+        age_and_reclaim(&key.r0); // the released id is old enough to be handed out again
+        let victim = key.r0.new_session();
         victim.declare_subscriber(None, 1, "z/y/**");
-        conn.bi_fwd();
-        put();
-        conn.bi_fwd();
+        key.conn.bi_fwd();
+        assert_eq!(
+            declared_id(&key.conn.a2b, "z/y"),
+            key.x,
+            "r0 should reuse the id"
+        );
+        key.put(1);
 
         let misdelivered: Vec<_> = victim
             .recorder()
@@ -489,6 +558,6 @@ mod router_mesh {
             .map(|p| p.wire_expr.suffix.to_string())
             .collect();
         assert_eq!(misdelivered, Vec::<String>::new());
-        assert_eq!(wild.recorder().pushes().len(), 2);
+        assert_eq!(key.wild.recorder().pushes().len(), 2);
     }
 }
