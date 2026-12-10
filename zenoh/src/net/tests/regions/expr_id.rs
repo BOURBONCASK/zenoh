@@ -340,6 +340,16 @@ mod router_mesh {
         (r0, r1, conn)
     }
 
+    /// Moves `h`'s clock past the minimum age and examines every due candidate.
+    fn age_and_reclaim(h: &Harness) {
+        let mut root = zread!(h.gateway.tables.tables).data.root_res.clone();
+        let _tables = zwrite!(h.gateway.tables.tables);
+        Resource::advance_expr_id_clock(&mut root, EXPR_ID_MIN_AGE);
+        for _ in 0..64 {
+            Resource::reclaim_expr_ids_turn(&mut root);
+        }
+    }
+
     fn weak_resource(h: &Harness, key: &str) -> std::sync::Weak<Resource> {
         Resource::get_resource(zread!(h.gateway.tables.tables).data._get_root(), key)
             .map(|res| Arc::downgrade(&res))
@@ -365,6 +375,12 @@ mod router_mesh {
         s.undeclare_queryable(2);
         s.undeclare_token(3);
         conn.bi_fwd();
+        // let the ids age on both routers; r0's releases reach r1, which may release in turn
+        for _ in 0..2 {
+            age_and_reclaim(r0);
+            age_and_reclaim(r1);
+            conn.bi_fwd();
+        }
         weak.into_iter()
             .flatten()
             .filter(|(_, res)| res.upgrade().is_some())

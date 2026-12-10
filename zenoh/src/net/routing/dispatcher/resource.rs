@@ -817,7 +817,7 @@ impl Resource {
             || res
                 .face_ctxs
                 .values()
-                .any(|ctx| ctx.remote_expr_id.is_some());
+                .any(|ctx| ctx.remote_expr_id.is_some() || ctx.other_remote_expr_ids > 0);
         if mapped.is_empty() || held {
             return CandidateVerdict::Drop;
         }
@@ -842,6 +842,7 @@ impl Resource {
             if let Some(ctx) = get_mut_unchecked(res).face_ctxs.get_mut(&face.id) {
                 get_mut_unchecked(ctx).local_expr_id = None;
             }
+            Resource::remove_unused_face_ctx(res, &face);
             // a closing face has already taken its mappings: nothing to send to it
             if get_mut_unchecked(&mut face)
                 .local_mappings
