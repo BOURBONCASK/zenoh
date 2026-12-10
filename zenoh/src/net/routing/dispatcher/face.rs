@@ -864,7 +864,7 @@ impl Primitives for Face {
                     hat.unpropagate_subscriber(ctx.reborrow(), res.clone());
                 }
                 get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
-                Resource::clean(&mut res);
+                Resource::clean_without_examination(&mut res);
             } else if let [last_owner] = &mut *remaining {
                 last_owner.unpropagate_last_non_owned_subscriber(ctx.reborrow(), res.clone())
             }
@@ -887,7 +887,7 @@ impl Primitives for Face {
                         hat.unpropagate_queryable(ctx.reborrow(), res.clone());
                     }
                     get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
-                    Resource::clean(&mut res);
+                    Resource::clean_without_examination(&mut res);
                 }
                 [(last_owner, _)] if last_owner != &region => hats[last_owner]
                     .unpropagate_last_non_owned_queryable(ctx.reborrow(), res.clone()),
@@ -915,7 +915,7 @@ impl Primitives for Face {
                     hat.unpropagate_token(ctx.reborrow(), res.clone());
                 }
                 get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
-                Resource::clean(&mut res);
+                Resource::clean_without_examination(&mut res);
             } else if let [last_owner] = &mut *remaining {
                 last_owner.unpropagate_last_non_owned_token(ctx.reborrow(), res.clone())
             }
@@ -923,19 +923,19 @@ impl Primitives for Face {
 
         for res in get_mut_unchecked(ctx.src_face).remote_mappings.values_mut() {
             get_mut_unchecked(res).face_ctxs.remove(&src_fid);
-            Resource::clean(res);
+            Resource::clean_without_examination(res);
         }
         get_mut_unchecked(ctx.src_face).remote_mappings.clear();
 
         for res in local_mappings.values_mut() {
             get_mut_unchecked(res).face_ctxs.remove(&src_fid);
-            Resource::clean(res);
+            Resource::clean_without_examination(res);
         }
         drop(local_mappings);
 
         for interest in get_mut_unchecked(ctx.src_face).local_interests.values_mut() {
             if let Some(mut res) = interest.res.take() {
-                Resource::clean(&mut res);
+                Resource::clean_without_examination(&mut res);
             }
         }
         get_mut_unchecked(ctx.src_face).local_interests.clear();
@@ -943,6 +943,8 @@ impl Primitives for Face {
         hats[region].close_face(ctx);
 
         tables.data.faces.remove(&src_fid);
+        // the cleans above examined no candidate: one turn for the whole close
+        Resource::examine_expr_id_candidates(&tables.data.root_res);
 
         drop(wtables);
         drop(ctrl_lock);

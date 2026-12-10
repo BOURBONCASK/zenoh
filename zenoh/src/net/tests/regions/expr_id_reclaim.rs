@@ -445,6 +445,44 @@ fn should_release_an_id_once_a_closed_face_that_mapped_the_key_twice_is_gone() {
 }
 
 #[test]
+fn should_release_at_most_one_budget_of_candidates_in_a_face_close() {
+    try_init_tracing_subscriber();
+    let router = Harness::new_router();
+    let watcher = client_face(&router);
+    watcher.interest(
+        1,
+        InterestMode::Future,
+        InterestOptions::KEYEXPRS + InterestOptions::TOKENS,
+        "**",
+    );
+    let session = router.new_session();
+    for i in 0..20 {
+        map_then_release_holder(&session, &format!("old/{i}"));
+    }
+    advance(&session, EXPR_ID_MIN_AGE);
+    let closing = client_face(&router);
+    for i in 0..30 {
+        closing.declare_token(None, i, format!("new/{i}"));
+    }
+    watcher.recorder().clear();
+
+    closing
+        .demux
+        .as_ref()
+        .expect("a face of the harness has a DeMux")
+        .closed();
+    let in_the_close = undeclared_ids(&watcher).len();
+    for i in 0..2 {
+        session.declare_token(None, 1_000 + i, format!("unrelated/{i}"));
+        session.undeclare_token(1_000 + i);
+    }
+
+    // the close ran one turn for all its cleans; ordinary cleans continue from there
+    assert_eq!(in_the_close, 8);
+    assert_eq!(undeclared_ids(&watcher).len(), 20);
+}
+
+#[test]
 fn should_queue_the_resource_again_once_a_child_that_held_it_is_removed() {
     let (_peer, routers, session) = peer_with_router_faces(1);
     let router = &routers[0];
