@@ -1002,7 +1002,7 @@ impl HatBaseTrait for Hat {
                         for hat in hats.values_mut() {
                             hat.unpropagate_subscriber(ctx.reborrow(), res.clone());
                         }
-                        Resource::clean(&mut res);
+                        Resource::clean_without_examination(&mut res);
                     } else if let [last_owner] = &mut *remaining {
                         last_owner
                             .unpropagate_last_non_owned_subscriber(ctx.reborrow(), res.clone())
@@ -1025,7 +1025,7 @@ impl HatBaseTrait for Hat {
                             for hat in hats.values_mut() {
                                 hat.unpropagate_queryable(ctx.reborrow(), res.clone());
                             }
-                            Resource::clean(&mut res);
+                            Resource::clean_without_examination(&mut res);
                         }
                         [(last_owner, _)] => hats[last_owner]
                             .unpropagate_last_non_owned_queryable(ctx.reborrow(), res.clone()),
@@ -1054,11 +1054,14 @@ impl HatBaseTrait for Hat {
                         for hat in hats.values_mut() {
                             hat.unpropagate_token(ctx.reborrow(), res.clone());
                         }
-                        Resource::clean(&mut res);
+                        Resource::clean_without_examination(&mut res);
                     } else if let [last_owner] = &mut *remaining {
                         last_owner.unpropagate_last_non_owned_token(ctx.reborrow(), res.clone())
                     }
                 }
+
+                // the cleans above examined no candidate: one turn for the whole removal
+                Resource::examine_expr_id_candidates(&ctx.tables.root_res);
 
                 hats[region]
                     .as_any_mut()
