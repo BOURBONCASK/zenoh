@@ -26,6 +26,7 @@ mod adminspace;
 mod closed_face;
 mod declare;
 mod expr_id;
+mod expr_id_reclaim;
 mod forwarding;
 mod interest;
 mod leaf_uplink;

@@ -19,7 +19,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Weak,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwapOption;
@@ -139,11 +139,18 @@ pub(crate) type FaceId = usize;
 /// Allocator of the [`ExprId`]s this node declares to a face.
 ///
 /// Hands out never-used ids first, then released ids in release order, so a released id is
-/// reused as late as possible. Allocation is amortized O(1) and returns `None` once every id
-/// is in use.
+/// reused as late as possible. A released id is not handed out again before `min_age` has passed
+/// since its release was sent, so that the peer has had that long to process the release before
+/// the id can mean another key. Allocation is amortized O(1) and returns `None` once no id is
+/// available.
 pub(crate) struct ExprIdAllocator {
     next_fresh: u32,
-    released: VecDeque<ExprId>,
+    /// Ids this node released, with the time their release was sent. Only ever appended with a
+    /// monotonic time, so it is ordered by release time.
+    released: VecDeque<(ExprId, Instant)>,
+    /// Ids that are free for this node and need no wait (never used, or released long enough
+    /// ago) but were held by the peer's mappings when last looked at.
+    skipped: VecDeque<ExprId>,
     exhaustion_reported: bool,
 }
 
@@ -152,35 +159,53 @@ impl Default for ExprIdAllocator {
         Self {
             next_fresh: 1,
             released: VecDeque::new(),
+            skipped: VecDeque::new(),
             exhaustion_reported: false,
         }
     }
 }
 
 impl ExprIdAllocator {
-    /// Returns an id for which `in_use` is false, or `None` when there is none.
-    pub(crate) fn allocate(&mut self, in_use: impl Fn(ExprId) -> bool) -> Option<ExprId> {
+    /// Returns an id for which `in_use` is false and, if it was released, whose release was sent
+    /// at least `min_age` before `now`; or `None` when there is none.
+    pub(crate) fn allocate(
+        &mut self,
+        in_use: impl Fn(ExprId) -> bool,
+        now: Instant,
+        min_age: Duration,
+    ) -> Option<ExprId> {
         while self.next_fresh <= u32::from(ExprId::MAX) {
             let id = self.next_fresh as ExprId;
             self.next_fresh += 1;
             if !in_use(id) {
                 return Some(id);
             }
-            self.released.push_back(id);
+            self.skipped.push_back(id);
         }
-        for _ in 0..self.released.len() {
-            let id = self.released.pop_front()?;
+        while let Some(&(id, since)) = self.released.front() {
+            if now.saturating_duration_since(since) < min_age {
+                break;
+            }
+            self.released.pop_front();
             if !in_use(id) {
                 return Some(id);
             }
-            self.released.push_back(id);
+            self.skipped.push_back(id);
+        }
+        for _ in 0..self.skipped.len() {
+            let id = self.skipped.pop_front()?;
+            if !in_use(id) {
+                return Some(id);
+            }
+            self.skipped.push_back(id);
         }
         None
     }
 
-    /// Makes `id` available again.
-    pub(crate) fn release(&mut self, id: ExprId) {
-        self.released.push_back(id);
+    /// Makes `id` available again from `min_age` after `released_at`, the time its release was
+    /// sent. `released_at` must not be earlier than that of a previous release.
+    pub(crate) fn release(&mut self, id: ExprId, released_at: Instant) {
+        self.released.push_back((id, released_at));
         self.exhaustion_reported = false;
     }
 }
@@ -303,7 +328,14 @@ impl FaceState {
     ) -> Option<&std::sync::Arc<Resource>> {
         match mapping {
             Mapping::Sender => self.remote_mappings.get(prefixid),
-            Mapping::Receiver => self.local_mappings.get(prefixid),
+            Mapping::Receiver => {
+                let res = self.local_mappings.get(prefixid);
+                if let Some(res) = res {
+                    // the peer addressed us with our id: keep it from being released
+                    res.mark_expr_id_used();
+                }
+                res
+            }
         }
     }
 
@@ -320,12 +352,14 @@ impl FaceState {
     }
 
     /// Allocates an id for a key expression this node declares to the face, or returns `None`
-    /// when every id is in use.
-    pub(crate) fn next_local_expr_id(&mut self) -> Option<ExprId> {
+    /// when no id is available (see [`ExprIdAllocator`]).
+    pub(crate) fn next_local_expr_id(&mut self, now: Instant, min_age: Duration) -> Option<ExprId> {
         let (local, remote) = (&self.local_mappings, &self.remote_mappings);
-        let id = self
-            .local_expr_ids
-            .allocate(|id| local.contains_key(&id) || remote.contains_key(&id));
+        let id = self.local_expr_ids.allocate(
+            |id| local.contains_key(&id) || remote.contains_key(&id),
+            now,
+            min_age,
+        );
         if id.is_none() && !self.local_expr_ids.exhaustion_reported {
             self.local_expr_ids.exhaustion_reported = true;
             tracing::warn!(
@@ -337,14 +371,6 @@ impl FaceState {
             );
         }
         id
-    }
-
-    /// Removes the mapping of a key expression this node declared to the face and makes its id
-    /// available again. Returns the unmapped resource, if any.
-    pub(crate) fn release_local_expr_id(&mut self, id: ExprId) -> Option<Arc<Resource>> {
-        let res = self.local_mappings.remove(&id)?;
-        self.local_expr_ids.release(id);
-        Some(res)
     }
 
     pub(crate) fn update_interceptors_caches(&self, res: &mut Arc<Resource>) {
@@ -987,19 +1013,52 @@ impl Primitives for Face {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use zenoh_protocol::core::ExprId;
 
     use super::ExprIdAllocator;
 
-    fn exhausted() -> ExprIdAllocator {
-        let mut ids = ExprIdAllocator::default();
-        while ids.allocate(|_| false).is_some() {}
-        ids
+    const MIN_AGE: Duration = Duration::from_secs(30);
+
+    /// An allocator driven by a manual clock.
+    struct Ids {
+        ids: ExprIdAllocator,
+        t0: Instant,
+        now: Duration,
+    }
+
+    impl Ids {
+        fn new() -> Self {
+            Self {
+                ids: ExprIdAllocator::default(),
+                t0: Instant::now(),
+                now: Duration::ZERO,
+            }
+        }
+
+        fn exhausted() -> Self {
+            let mut ids = Self::new();
+            while ids.allocate(|_| false).is_some() {}
+            ids
+        }
+
+        fn allocate(&mut self, in_use: impl Fn(ExprId) -> bool) -> Option<ExprId> {
+            self.ids.allocate(in_use, self.t0 + self.now, MIN_AGE)
+        }
+
+        fn release(&mut self, id: ExprId) {
+            self.ids.release(id, self.t0 + self.now);
+        }
+
+        fn advance(&mut self, by: Duration) {
+            self.now += by;
+        }
     }
 
     #[test]
     fn should_start_at_one() {
-        let mut ids = ExprIdAllocator::default();
+        let mut ids = Ids::new();
 
         let id = ids.allocate(|_| false);
 
@@ -1008,7 +1067,7 @@ mod tests {
 
     #[test]
     fn should_hand_out_every_non_zero_id_once() {
-        let mut ids = ExprIdAllocator::default();
+        let mut ids = Ids::new();
 
         let count = std::iter::from_fn(|| ids.allocate(|_| false)).count();
 
@@ -1017,7 +1076,7 @@ mod tests {
 
     #[test]
     fn should_return_none_when_exhausted() {
-        let mut ids = exhausted();
+        let mut ids = Ids::exhausted();
 
         let id = ids.allocate(|_| false);
 
@@ -1026,9 +1085,10 @@ mod tests {
 
     #[test]
     fn should_prefer_fresh_ids_over_released_ones() {
-        let mut ids = ExprIdAllocator::default();
+        let mut ids = Ids::new();
         let first = ids.allocate(|_| false).unwrap();
         ids.release(first);
+        ids.advance(MIN_AGE);
 
         let next = ids.allocate(|_| false);
 
@@ -1037,9 +1097,10 @@ mod tests {
 
     #[test]
     fn should_reuse_released_ids_in_release_order() {
-        let mut ids = exhausted();
+        let mut ids = Ids::exhausted();
         ids.release(7);
         ids.release(3);
+        ids.advance(MIN_AGE);
 
         let reused = [ids.allocate(|_| false), ids.allocate(|_| false)];
 
@@ -1047,8 +1108,55 @@ mod tests {
     }
 
     #[test]
+    fn should_not_reuse_an_id_before_min_age_after_its_release() {
+        let mut ids = Ids::exhausted();
+        ids.release(7);
+        ids.advance(MIN_AGE - Duration::from_millis(1));
+
+        let id = ids.allocate(|_| false);
+
+        assert_eq!(id, None);
+    }
+
+    #[test]
+    fn should_reuse_an_id_once_min_age_has_passed_since_its_release() {
+        let mut ids = Ids::exhausted();
+        ids.release(7);
+        ids.advance(MIN_AGE);
+
+        let id = ids.allocate(|_| false);
+
+        assert_eq!(id, Some(7));
+    }
+
+    #[test]
+    fn should_reuse_an_aged_id_released_before_a_young_one() {
+        let mut ids = Ids::exhausted();
+        ids.release(7);
+        ids.advance(MIN_AGE);
+        ids.release(3);
+
+        let reused = [ids.allocate(|_| false), ids.allocate(|_| false)];
+
+        assert_eq!(reused, [Some(7), None]);
+    }
+
+    #[test]
+    fn should_hand_out_an_aged_id_the_peer_held_once_it_is_free() {
+        let mut ids = Ids::exhausted();
+        ids.release(7);
+        ids.release(3);
+        ids.advance(MIN_AGE);
+        assert_eq!(ids.allocate(|id| id == 7), Some(3));
+
+        let id = ids.allocate(|_| false);
+
+        assert_eq!(id, Some(7));
+    }
+
+    #[test]
     fn should_skip_ids_in_use() {
-        let mut ids = ExprIdAllocator::default();
+        let mut ids = Ids::new();
 
         let id = ids.allocate(|id| id < 5);
 
@@ -1057,7 +1165,7 @@ mod tests {
 
     #[test]
     fn should_hand_out_a_skipped_id_once_it_is_free() {
-        let mut ids = ExprIdAllocator::default();
+        let mut ids = Ids::new();
         ids.allocate(|id| id == 1);
         while ids.allocate(|id| id == 1).is_some() {}
 
