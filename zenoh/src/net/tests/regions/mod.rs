@@ -29,6 +29,7 @@ mod expr_id;
 mod expr_id_reclaim;
 mod forwarding;
 mod interest;
+mod leaf_owner_loss;
 mod leaf_routers;
 mod nodeidx_reuse;
 mod oam;
