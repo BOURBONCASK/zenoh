@@ -31,6 +31,7 @@ mod forwarding;
 mod interest;
 mod nodeidx_reuse;
 mod oam;
+mod owner_loss;
 
 use std::{
     any::Any,
@@ -803,6 +804,7 @@ pub(crate) struct HarnessBuilder {
     start_adminspace: bool,
     manual_tree_computation: bool,
     gateway: Option<String>,
+    without_queryable_list_fix: bool,
 }
 
 impl HarnessBuilder {
@@ -815,6 +817,7 @@ impl HarnessBuilder {
             start_adminspace: false,
             manual_tree_computation: false,
             gateway: None,
+            without_queryable_list_fix: false,
         }
     }
 
@@ -872,12 +875,24 @@ impl HarnessBuilder {
         self
     }
 
+    /// Make this router list its queryables as a router did before the fix of
+    /// `unregister_queryable` in the router hat (default: `false`): a stand-in for a router of
+    /// an earlier build, to test it next to routers of this one. Nothing else differs.
+    pub(crate) fn without_queryable_list_fix(mut self, value: bool) -> Self {
+        self.without_queryable_list_fix = value;
+        self
+    }
+
     /// Consume this builder and produce a [`Harness`].
     pub(crate) fn build(self) -> Harness {
         let manual_tree_computation = self.manual_tree_computation;
+        let without_queryable_list_fix = self.without_queryable_list_fix;
         let harness = self.build_harness();
         if manual_tree_computation {
             harness.with_router_hats(|hat, _| hat.set_manual_tree_computation(true));
+        }
+        if without_queryable_list_fix {
+            harness.with_router_hats(|hat, _| hat.set_without_queryable_list_fix(true));
         }
         harness
     }
