@@ -257,6 +257,36 @@ pub(crate) trait HatBaseTrait: Any {
     /// Converts a message source [`NodeId`] and its source [`FaceState`] into the source [`ZenohIdProto`].
     fn remote_node_id_to_zid(&self, src: &FaceState, node_id: NodeId) -> Option<ZenohIdProto>;
 
+    /// Whether a subscriber, queryable or token (un)declaration received on `src`, sourced at
+    /// `node_id`, is admitted at all (before it is registered or propagated to other regions).
+    /// `kind` names the entity for diagnostics.
+    fn admits_declaration_origin(
+        &mut self,
+        _src: &FaceState,
+        _node_id: NodeId,
+        _kind: &str,
+    ) -> bool {
+        true
+    }
+
+    /// Whether a put/delete or query received on `src`, sourced at `node_id`, is admitted at all
+    /// (before its route is selected). Only asked for faces built with
+    /// [`FaceState::leaf`](crate::net::routing::dispatcher::face::FaceState) set.
+    fn admits_data_origin(
+        &self,
+        _src: &FaceState,
+        _node_id: NodeId,
+        _kind: crate::net::protocol::network::LeafDataDrop,
+    ) -> bool {
+        true
+    }
+
+    /// Whether this hat's region is a subregion of leaf routers (`gateway.south[].leaf_routers`):
+    /// the faces it owns then check the source of what they receive.
+    fn is_leaf(&self) -> bool {
+        false
+    }
+
     /// Returns the list of `zid`'s gateways. Assumes the hat is south-bound.
     fn gateways_of(&self, tables: &TablesData, zid: &ZenohIdProto) -> Option<Vec<ZenohIdProto>>;
 

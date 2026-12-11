@@ -296,6 +296,7 @@ impl Gateway {
                     tables.hats.map_ref(|hat| hat.new_face()),
                 )
                 .whatami(whatami)
+                .leaf(tables.hats[region].is_leaf())
                 .ingress_interceptors(ingress.clone());
 
                 #[cfg(feature = "stats")]

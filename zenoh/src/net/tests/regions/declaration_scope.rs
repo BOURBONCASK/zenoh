@@ -95,6 +95,21 @@ const GATEWAY_OBSERVE: &str = r#"{
 
 const GATEWAY_WITHOUT_SCOPE: &str = r#"{ south: [{ filters: [{ modes: ["router"] }] }] }"#;
 
+/// `conf` with `leaf_routers: true` on its south entry when `leaf` is set. With a router
+/// subregion of leaves, the scope filters what it sends exactly as without the option.
+fn leaf_routers(conf: &str, leaf: bool) -> String {
+    const FILTERS: &str = r#"filters: [{ modes: ["router"] }]"#;
+    if leaf {
+        assert!(
+            conf.contains(FILTERS),
+            "no south entry to put the option on"
+        );
+        conf.replacen(FILTERS, &format!("{FILTERS}, leaf_routers: true"), 1)
+    } else {
+        conf.to_string()
+    }
+}
+
 const SN_A: &str = "TEST000000000000001";
 const SN_B: &str = "TEST000000000000002";
 const SN_N: &str = "TEST000000000000003";
@@ -417,13 +432,12 @@ const UNSCOPED: &str = "fleet/status";
 
 /// Declarations of other regions (here: sessions of the gateway) enter the scoped subregion as
 /// declarations of the gateway itself.
-#[test]
-fn declarations_of_the_gateway_are_scoped() {
+fn declarations_of_the_gateway_are_scoped_case(leaf: bool) {
     try_init_tracing_subscriber();
     let (own_a, own_b) = (own(SN_A), own(SN_B));
     let (own_a, own_b) = (own_a.as_str(), own_b.as_str());
 
-    let g = gateway(GATEWAY);
+    let g = gateway(&leaf_routers(GATEWAY, leaf));
     let (a, b, u) = (
         router(Some(zid_of(SN_A))),
         router(Some(zid_of(SN_B))),
@@ -467,15 +481,25 @@ fn declarations_of_the_gateway_are_scoped() {
     }
 }
 
+#[test]
+fn declarations_of_the_gateway_are_scoped() {
+    declarations_of_the_gateway_are_scoped_case(false);
+}
+
+/// [`declarations_of_the_gateway_are_scoped`] with `leaf_routers: true` on the scoped subregion.
+#[test]
+fn declarations_of_the_gateway_are_scoped_with_leaf_routers() {
+    declarations_of_the_gateway_are_scoped_case(true);
+}
+
 /// Declarations of a router of the scoped subregion are forwarded to the other routers of the
 /// subregion along the tree of their source.
-#[test]
-fn declarations_forwarded_within_the_subregion_are_scoped() {
+fn declarations_forwarded_within_the_subregion_are_scoped_case(leaf: bool) {
     try_init_tracing_subscriber();
     let (own_a, own_b) = (own(SN_A), own(SN_B));
     let (own_a, own_b) = (own_a.as_str(), own_b.as_str());
 
-    let g = gateway(GATEWAY);
+    let g = gateway(&leaf_routers(GATEWAY, leaf));
     let (a, b, u) = (
         router(Some(zid_of(SN_A))),
         router(Some(zid_of(SN_B))),
@@ -516,10 +540,20 @@ fn declarations_forwarded_within_the_subregion_are_scoped() {
     }
 }
 
+#[test]
+fn declarations_forwarded_within_the_subregion_are_scoped() {
+    declarations_forwarded_within_the_subregion_are_scoped_case(false);
+}
+
+/// [`declarations_forwarded_within_the_subregion_are_scoped`] with `leaf_routers: true` on the scoped subregion.
+#[test]
+fn declarations_forwarded_within_the_subregion_are_scoped_with_leaf_routers() {
+    declarations_forwarded_within_the_subregion_are_scoped_case(true);
+}
+
 /// The declarations that exist when a router connects are replayed to it once it becomes a
 /// child in the trees of the subregion; a router that reconnects gets the current ones again.
-#[test]
-fn declarations_replayed_to_a_new_router_are_scoped() {
+fn declarations_replayed_to_a_new_router_are_scoped_case(leaf: bool) {
     try_init_tracing_subscriber();
     let (own_a, own_b) = (own(SN_A), own(SN_B));
     let (own_a, own_b) = (own_a.as_str(), own_b.as_str());
@@ -527,7 +561,7 @@ fn declarations_replayed_to_a_new_router_are_scoped() {
     let later_a = format!("{SN_A}/svc/default/pub/later");
     let (later_a, later_b) = (later_a.as_str(), later_b.as_str());
 
-    let g = gateway(GATEWAY);
+    let g = gateway(&leaf_routers(GATEWAY, leaf));
     let (a, b) = (router(Some(zid_of(SN_A))), router(Some(zid_of(SN_B))));
     let mut g_a = connect_south(&g, &a);
     settle(&mut [&mut g_a]);
@@ -579,15 +613,25 @@ fn declarations_replayed_to_a_new_router_are_scoped() {
     }
 }
 
+#[test]
+fn declarations_replayed_to_a_new_router_are_scoped() {
+    declarations_replayed_to_a_new_router_are_scoped_case(false);
+}
+
+/// [`declarations_replayed_to_a_new_router_are_scoped`] with `leaf_routers: true` on the scoped subregion.
+#[test]
+fn declarations_replayed_to_a_new_router_are_scoped_with_leaf_routers() {
+    declarations_replayed_to_a_new_router_are_scoped_case(true);
+}
+
 /// Many declare/undeclare cycles, with the same keys declared on both sides, leave nothing
 /// behind, and each face is sent as many undeclarations as declarations.
-#[test]
-fn churn_leaves_no_stale_declaration() {
+fn churn_leaves_no_stale_declaration_case(leaf: bool) {
     try_init_tracing_subscriber();
     let (own_a, own_b) = (own(SN_A), own(SN_B));
     let (own_a, own_b) = (own_a.as_str(), own_b.as_str());
 
-    let g = gateway(GATEWAY);
+    let g = gateway(&leaf_routers(GATEWAY, leaf));
     let (a, b) = (router(Some(zid_of(SN_A))), router(Some(zid_of(SN_B))));
     const CYCLES: usize = 20;
 
@@ -634,14 +678,24 @@ fn churn_leaves_no_stale_declaration() {
     }
 }
 
-/// Without the option, every declaration reaches every router of the subregion.
 #[test]
-fn declarations_are_not_scoped_by_default() {
+fn churn_leaves_no_stale_declaration() {
+    churn_leaves_no_stale_declaration_case(false);
+}
+
+/// [`churn_leaves_no_stale_declaration`] with `leaf_routers: true` on the scoped subregion.
+#[test]
+fn churn_leaves_no_stale_declaration_with_leaf_routers() {
+    churn_leaves_no_stale_declaration_case(true);
+}
+
+/// Without the option, every declaration reaches every router of the subregion.
+fn declarations_are_not_scoped_by_default_case(leaf: bool) {
     try_init_tracing_subscriber();
     let (own_a, own_b) = (own(SN_A), own(SN_B));
     let (own_a, own_b) = (own_a.as_str(), own_b.as_str());
 
-    let g = gateway(GATEWAY_WITHOUT_SCOPE);
+    let g = gateway(&leaf_routers(GATEWAY_WITHOUT_SCOPE, leaf));
     let (a, b) = (router(Some(zid_of(SN_A))), router(Some(zid_of(SN_B))));
     let (mut g_a, mut g_b) = (connect_south(&g, &a), connect_south(&g, &b));
     settle(&mut [&mut g_a, &mut g_b]);
@@ -660,15 +714,25 @@ fn declarations_are_not_scoped_by_default() {
     assert_eq!(known(&b), known_all(keys));
 }
 
+#[test]
+fn declarations_are_not_scoped_by_default() {
+    declarations_are_not_scoped_by_default_case(false);
+}
+
+/// [`declarations_are_not_scoped_by_default`] with `leaf_routers: true` on the scoped subregion.
+#[test]
+fn declarations_are_not_scoped_by_default_with_leaf_routers() {
+    declarations_are_not_scoped_by_default_case(true);
+}
+
 /// Only the subregion that has the option is filtered: a north router gets every declaration,
 /// even if its Zenoh ID yields a scope.
-#[test]
-fn declarations_to_other_regions_are_not_scoped() {
+fn declarations_to_other_regions_are_not_scoped_case(leaf: bool) {
     try_init_tracing_subscriber();
     let (own_a, own_b) = (own(SN_A), own(SN_B));
     let (own_a, own_b) = (own_a.as_str(), own_b.as_str());
 
-    let g = gateway(GATEWAY);
+    let g = gateway(&leaf_routers(GATEWAY, leaf));
     let (a, n) = (router(Some(zid_of(SN_A))), router(Some(zid_of(SN_N))));
     let (mut g_a, mut g_n) = (connect_south(&g, &a), connect_north(&g, &n));
     settle(&mut [&mut g_a, &mut g_n]);
@@ -689,14 +753,24 @@ fn declarations_to_other_regions_are_not_scoped() {
     assert_eq!(known(&a), known_all([own_a, WILD]));
 }
 
+#[test]
+fn declarations_to_other_regions_are_not_scoped() {
+    declarations_to_other_regions_are_not_scoped_case(false);
+}
+
+/// [`declarations_to_other_regions_are_not_scoped`] with `leaf_routers: true` on the scoped subregion.
+#[test]
+fn declarations_to_other_regions_are_not_scoped_with_leaf_routers() {
+    declarations_to_other_regions_are_not_scoped_case(true);
+}
+
 /// Data, queries and liveliness between the gateway side and a router of the scoped subregion
 /// work in both directions: they rely on what that router declared to the gateway, which is not
 /// filtered, and on the gateway's declarations on its scope, which pass.
-#[test]
-fn data_queries_and_liveliness_flow_within_a_scope() {
+fn data_queries_and_liveliness_flow_within_a_scope_case(leaf: bool) {
     try_init_tracing_subscriber();
 
-    let g = gateway(GATEWAY);
+    let g = gateway(&leaf_routers(GATEWAY, leaf));
     let (a, b) = (router(Some(zid_of(SN_A))), router(Some(zid_of(SN_B))));
     let (mut g_a, mut g_b) = (connect_south(&g, &a), connect_south(&g, &b));
     settle(&mut [&mut g_a, &mut g_b]);
@@ -751,6 +825,17 @@ fn data_queries_and_liveliness_flow_within_a_scope() {
     assert_eq!(g_b.a2b.recorder().pushes().len(), 0);
     assert_eq!(g_b.a2b.recorder().requests().len(), 0);
     assert_eq!(sent(&g_b.a2b), Sent::default());
+}
+
+#[test]
+fn data_queries_and_liveliness_flow_within_a_scope() {
+    data_queries_and_liveliness_flow_within_a_scope_case(false);
+}
+
+/// [`data_queries_and_liveliness_flow_within_a_scope`] with `leaf_routers: true` on the scoped subregion.
+#[test]
+fn data_queries_and_liveliness_flow_within_a_scope_with_leaf_routers() {
+    data_queries_and_liveliness_flow_within_a_scope_case(true);
 }
 
 /// G—A—B, all declarations made once the graph has converged. A is the next hop towards B,
@@ -972,12 +1057,11 @@ fn messages(sent: &Sent) -> u64 {
 /// Observe mode sends what a gateway without the option sends, and counts exactly what enforce
 /// mode withholds. The identity check reports A, which declares on B's scope, and not B, in
 /// both modes.
-#[test]
-fn observe_mode_withholds_nothing_and_counts_what_enforce_mode_withholds() {
+fn observe_mode_withholds_nothing_and_counts_what_enforce_mode_withholds_case(leaf: bool) {
     try_init_tracing_subscriber();
-    let (enforced, enforce_counts) = mode_scenario(GATEWAY);
-    let (observed, observe_counts) = mode_scenario(GATEWAY_OBSERVE);
-    let (unscoped, no_counts) = mode_scenario(GATEWAY_WITHOUT_SCOPE);
+    let (enforced, enforce_counts) = mode_scenario(&leaf_routers(GATEWAY, leaf));
+    let (observed, observe_counts) = mode_scenario(&leaf_routers(GATEWAY_OBSERVE, leaf));
+    let (unscoped, no_counts) = mode_scenario(&leaf_routers(GATEWAY_WITHOUT_SCOPE, leaf));
 
     assert_eq!(observed, unscoped);
     assert_eq!(no_counts, None);
@@ -994,13 +1078,23 @@ fn observe_mode_withholds_nothing_and_counts_what_enforce_mode_withholds() {
     }
 }
 
+#[test]
+fn observe_mode_withholds_nothing_and_counts_what_enforce_mode_withholds() {
+    observe_mode_withholds_nothing_and_counts_what_enforce_mode_withholds_case(false);
+}
+
+/// [`observe_mode_withholds_nothing_and_counts_what_enforce_mode_withholds`] with `leaf_routers: true` on the scoped subregion.
+#[test]
+fn observe_mode_withholds_nothing_and_counts_what_enforce_mode_withholds_with_leaf_routers() {
+    observe_mode_withholds_nothing_and_counts_what_enforce_mode_withholds_case(true);
+}
+
 /// The mode is read when the router starts: changing it in the configuration of a running
 /// router has no effect.
-#[test]
-fn the_mode_is_read_at_start_only() {
+fn the_mode_is_read_at_start_only_case(leaf: bool) {
     try_init_tracing_subscriber();
     let own_b = own(SN_B);
-    let g = gateway(GATEWAY);
+    let g = gateway(&leaf_routers(GATEWAY, leaf));
     let a = router(Some(zid_of(SN_A)));
     let mut ga = connect_south(&g, &a);
     settle(&mut [&mut ga]);
@@ -1019,6 +1113,17 @@ fn the_mode_is_read_at_start_only() {
     settle(&mut [&mut ga]);
     assert_eq!(sent(&ga.a2b), Sent::default());
     assert_eq!(scope_state(&g, SN_A).0, [3, 0, 0]);
+}
+
+#[test]
+fn the_mode_is_read_at_start_only() {
+    the_mode_is_read_at_start_only_case(false);
+}
+
+/// [`the_mode_is_read_at_start_only`] with `leaf_routers: true` on the scoped subregion.
+#[test]
+fn the_mode_is_read_at_start_only_with_leaf_routers() {
+    the_mode_is_read_at_start_only_case(true);
 }
 
 /// G—A, then A—B, past the grace period: what the gateway sends to A across the transit
@@ -1689,4 +1794,82 @@ fn the_close_summary_counts_the_leaf_states_before_the_face_was_unfiltered() {
             closed[0]
         );
     }
+}
+
+/// What the gateway and C hold, past the grace period, in [`misclassified_transit`].
+#[derive(Debug)]
+struct BehindTransit {
+    /// C's entities (in its scope and unscoped) that G knows from other routers.
+    at_g: [BTreeSet<String>; 3],
+    /// What C knows from other routers (G's app has an entity in C's scope).
+    at_c: [BTreeSet<String>; 3],
+    transit: TransitCounts,
+    /// A's leaf counts: link states of other routers, links to other routers, declarations
+    /// sourced at other routers.
+    a_leaf: (u64, u64, u64),
+}
+
+/// G—A—C, A and C in one router network below G, so that A is a transit router of the scoped
+/// subregion; with `leaf` it is misclassified as a leaf. C and G's app declare entities in C's
+/// scope (and C an unscoped one); then the grace period passes.
+fn misclassified_transit(leaf: bool) -> BehindTransit {
+    let own_b = own(SN_B);
+    let g = gateway(&leaf_routers(GATEWAY, leaf));
+    let (a, c) = (router(Some(zid_of(SN_A))), router(Some(zid_of(SN_B))));
+    let mut ga = connect_south(&g, &a);
+    let mut ac = connect_routers(&a, &c);
+    settle(&mut [&mut ga, &mut ac]);
+    declare(&c.new_session(), 1, &[own_b.as_str(), UNSCOPED]);
+    declare(&g.new_session(), 100, &[own_b.as_str()]);
+    settle(&mut [&mut ga, &mut ac]);
+    elapse(&g, GRACE + Duration::from_secs(1));
+    settle(&mut [&mut ga, &mut ac]);
+    let a_leaf = scoped_hat(&g, |hat, _| hat.leaf_counts_of(&a.zid()))
+        .map(|c| (c.foreign_records, c.foreign_claims, c.foreign_origins))
+        .unwrap_or_default();
+    BehindTransit {
+        at_g: known(&g),
+        at_c: known(&c),
+        transit: transit_faces(&g),
+        a_leaf,
+    }
+}
+
+/// With `leaf_routers`, the gateway keeps only a star of its leaves, so a router of the scoped
+/// subregion that is in fact a transit router is never a transit next hop for the scope, which
+/// therefore never stops filtering it. What is behind it is not admitted (the leaf admission
+/// drops it and counts it on the leaf's link) instead of being served unfiltered. Both options
+/// belong together on a subregion only where every router is a leaf with a single uplink.
+#[test]
+fn a_misclassified_transit_router_is_not_unfiltered_with_leaf_routers() {
+    try_init_tracing_subscriber();
+    let own_b = own(SN_B);
+
+    let scope_only = misclassified_transit(false);
+    assert_eq!(
+        scope_only.transit,
+        transit(0, 1, 1, 0),
+        "the scope detects the transit router"
+    );
+    assert_eq!(scope_only.at_g, known_all([own_b.as_str(), UNSCOPED]));
+    assert_eq!(scope_only.at_c, known_all([own_b.as_str()]));
+
+    let with_leaf = misclassified_transit(true);
+    assert_eq!(
+        with_leaf.transit,
+        transit(0, 0, 0, 0),
+        "no transit next hop in the star"
+    );
+    assert_eq!(
+        with_leaf.at_g,
+        known_all([]),
+        "nothing behind A is admitted"
+    );
+    assert_eq!(with_leaf.at_c, known_all([]), "nothing reaches C through A");
+    let (records, claims, origins) = with_leaf.a_leaf;
+    assert!(
+        records > 0 && claims > 0 && origins > 0,
+        "{:?}",
+        with_leaf.a_leaf
+    );
 }

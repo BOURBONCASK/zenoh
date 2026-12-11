@@ -50,7 +50,7 @@ use crate::net::{
     codec::Zenoh080Routing,
     protocol::{
         linkstate::{link_weights_from_config, LinkStateList},
-        network::{LinkId, Network},
+        network::{LeafCounts, LeafDataDrop, LeafDrop, LinkId, Network},
         ROUTERS_NET_NAME,
     },
     routing::{
@@ -748,6 +748,40 @@ impl Hat {
         }
     }
 
+    /// In a leaf subregion (`gateway.south[].leaf_routers`), whether a subscriber, queryable or
+    /// token (un)declaration received on `face` is sourced at the router of `face` itself.
+    /// Anything else (this router, another router, an unknown node id) is counted on the link.
+    fn leaf_admits_origin(&mut self, face: &FaceState, node_id: NodeId, kind: &str) -> bool {
+        let link_id = self.face_hat(face).link_id;
+        let Some(link) = self.net_mut().get_link_mut(link_id) else {
+            tracing::error!(
+                "Could not find corresponding link in routers network for {}",
+                face
+            );
+            return false;
+        };
+        match link.get_zid(&(node_id as u64)).copied() {
+            Some(origin) if origin == face.zid => return true,
+            Some(origin) => link.leaf_drop(
+                LeafDrop::ForeignOrigin,
+                format_args!("a {kind} sourced at the other router {origin}"),
+            ),
+            None => link.leaf_drop(
+                LeafDrop::ForeignOrigin,
+                format_args!("a {kind} sourced at the unknown node id {node_id}"),
+            ),
+        }
+        false
+    }
+
+    /// What the leaf router `zid` announced beyond itself on its live link, if this is a leaf
+    /// subregion and it has one.
+    #[cfg_attr(not(all(test, feature = "test")), allow(dead_code))]
+    pub(crate) fn leaf_counts_of(&self, zid: &ZenohIdProto) -> Option<LeafCounts> {
+        let net = self.routers_net.as_ref()?;
+        net.get_link_from_zid(zid).map(|link| link.leaf_counts())
+    }
+
     /// Forgets the entities of `removed_routers`, and returns the resources that this region no
     /// longer owns: those that lost their last entity of a router other than this one (`zid`).
     ///
@@ -841,11 +875,12 @@ impl HatBaseTrait for Hat {
             .linkstate()
             .transport_weights()
             .clone();
-        let declaration_scope = match (self.region, config.gateway.south.as_ref()) {
+        let (declaration_scope, leaf_routers) = match (self.region, config.gateway.south.as_ref()) {
             (Region::South { id, .. }, Some(GatewaySouthConf::Custom(subregions))) => subregions
                 .get(id)
-                .and_then(|subregion| subregion.declaration_scope.clone()),
-            _ => None,
+                .map(|subregion| (subregion.declaration_scope.clone(), subregion.leaf_routers))
+                .unwrap_or_default(),
+            _ => (None, false),
         };
         drop(config_guard);
 
@@ -874,6 +909,14 @@ impl HatBaseTrait for Hat {
             link_weights_from_config(router_link_weights, ROUTERS_NET_NAME)?,
             self.region().bound(),
         ));
+        if leaf_routers {
+            self.net_mut().set_leaf();
+            tracing::info!(
+                region = %self.region,
+                "Leaf routers: only the own link state of each router of this subregion, with its \
+                 link to this router, and only the declarations it sources are admitted"
+            );
+        }
         Ok(())
     }
 
@@ -971,6 +1014,34 @@ impl HatBaseTrait for Hat {
                     "withheld"
                 },
                 foreign
+            );
+        }
+
+        let link_id = self.face_hat(ctx.src_face).link_id;
+        if let Some(counts) = self
+            .net()
+            .get_link(link_id)
+            .filter(|_| self.net().is_leaf())
+            .map(|link| link.leaf_counts())
+            .filter(|counts| counts.has_violations())
+        {
+            tracing::info!(
+                "Leaf router {} ({}) closed; dropped from it: {} link states of other routers, {} \
+                 links to other routers, {} own states without its link to this router, {} own \
+                 states as a gateway, {} node id rebindings, {} declarations, {} puts/deletes and \
+                 {} queries sourced at other routers (and {} echoed link states of live peers, \
+                 ignored as expected)",
+                ctx.src_face.zid,
+                ctx.src_face,
+                counts.foreign_records,
+                counts.foreign_claims,
+                counts.missing_claims,
+                counts.gateway_flags,
+                counts.rebinds,
+                counts.foreign_origins,
+                counts.foreign_pushes,
+                counts.foreign_requests,
+                counts.live_peer_records,
             );
         }
 
@@ -1179,6 +1250,43 @@ impl HatBaseTrait for Hat {
 
     fn remote_node_id_to_zid(&self, src: &FaceState, node_id: NodeId) -> Option<ZenohIdProto> {
         self.get_router(src, node_id)
+    }
+
+    fn admits_declaration_origin(&mut self, src: &FaceState, node_id: NodeId, kind: &str) -> bool {
+        if !self.owns(src) || !self.net().is_leaf() {
+            return true;
+        }
+        self.leaf_admits_origin(src, node_id, kind)
+    }
+
+    fn admits_data_origin(&self, src: &FaceState, node_id: NodeId, kind: LeafDataDrop) -> bool {
+        if !self.owns(src) || !self.net().is_leaf() {
+            return true;
+        }
+        let Some(link) = self.net().get_link(self.face_hat(src).link_id) else {
+            return false;
+        };
+        match link.get_zid(&(node_id as u64)) {
+            Some(origin) if *origin == src.zid => true,
+            Some(origin) => {
+                link.leaf_drop_data(
+                    kind,
+                    format_args!("{kind:?} sourced at the other router {origin}"),
+                );
+                false
+            }
+            None => {
+                link.leaf_drop_data(
+                    kind,
+                    format_args!("{kind:?} sourced at the unknown node id {node_id}"),
+                );
+                false
+            }
+        }
+    }
+
+    fn is_leaf(&self) -> bool {
+        self.routers_net.as_ref().is_some_and(|net| net.is_leaf())
     }
 
     #[tracing::instrument(level = "trace", skip(_tables), ret)]

@@ -42,14 +42,19 @@ use super::{
 };
 #[cfg(feature = "unstable")]
 use crate::api::timestamp_stack::push_ts_interception;
-use crate::net::routing::{
-    dispatcher::{
-        face::Face,
-        local_resources::{LocalResourceInfoTrait, LocalResources},
-        tables::{InterRegionFilter, Tables},
+use crate::net::{
+    protocol::network::LeafDataDrop,
+    routing::{
+        dispatcher::{
+            face::Face,
+            local_resources::{LocalResourceInfoTrait, LocalResources},
+            tables::{InterRegionFilter, Tables},
+        },
+        gateway::{
+            get_or_set_route, node_id_as_source, QueryDirection, QueryTargetQabl, RouteBuilder,
+        },
+        hat::{DispatcherContext, SendDeclare, UnregisterEntityResult},
     },
-    gateway::{get_or_set_route, node_id_as_source, QueryDirection, QueryTargetQabl, RouteBuilder},
-    hat::{DispatcherContext, SendDeclare, UnregisterEntityResult},
 };
 #[derive(Clone)]
 pub(crate) struct Query {
@@ -78,6 +83,9 @@ impl Face {
         node_id: NodeId,
         send_declare: &mut SendDeclare,
     ) {
+        if !self.admits_origin(node_id, "queryable") {
+            return;
+        }
         self.with_mapped_expr(expr, |tables, mut res| {
             let region = self.state.region;
 
@@ -124,6 +132,9 @@ impl Face {
         node_id: NodeId,
         send_declare: &mut SendDeclare,
     ) {
+        if !self.admits_origin(node_id, "queryable") {
+            return;
+        }
         self.with_mapped_nullable_expr(expr, /* make_if_unknown */ false, |tables, res| {
             let region = self.state.region;
 
@@ -200,6 +211,26 @@ impl Face {
 
     pub fn route_query(&self, msg: &mut Request) {
         let rtables = zread!(self.tables.tables);
+        // A leaf router's face: only what the leaf itself sourced is routed (the generic path
+        // would treat an unknown source as this router's own query). A rejected query is closed.
+        if self.state.leaf
+            && !rtables.hats[self.state.region].admits_data_origin(
+                &self.state,
+                msg.ext_nodeid.node_id,
+                LeafDataDrop::Request,
+            )
+        {
+            drop(rtables);
+            self.state
+                .primitives
+                .clone()
+                .send_response_final(&mut ResponseFinal {
+                    rid: msg.id,
+                    ext_qos: msg.ext_qos,
+                    ext_tstamp: None,
+                });
+            return;
+        }
         match rtables
             .data
             .get_mapping(&self.state, &msg.wire_expr.scope, msg.wire_expr.mapping)

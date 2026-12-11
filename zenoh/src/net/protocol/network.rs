@@ -15,6 +15,7 @@
 use std::{
     collections::{HashMap, HashSet},
     convert::TryInto,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use itertools::Itertools;
@@ -82,6 +83,79 @@ pub(crate) struct Link {
     zid: ZenohIdProto,
     mappings: VecMap<ZenohIdProto>,
     local_mappings: VecMap<u64>,
+    /// What a leaf router announced beyond itself (only counted in leaf mode).
+    leaf: LeafCounts,
+    /// Puts/deletes and queries from a leaf router dropped for their source (only counted in
+    /// leaf mode). Atomic: data and queries are routed under the read lock of the tables.
+    leaf_data: [AtomicU64; 2],
+}
+
+/// What a router of a leaf subregion (`gateway.south[].leaf_routers`) announced beyond itself
+/// on its link, counted before it was dropped.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LeafCounts {
+    /// Link states of other routers (or of unknown node ids).
+    pub(crate) foreign_records: u64,
+    /// Links of its own state to routers other than this one.
+    pub(crate) foreign_claims: u64,
+    /// Own states that did not claim its link to this router (the live link stood for it).
+    pub(crate) missing_claims: u64,
+    /// Own states that announced it as a gateway.
+    pub(crate) gateway_flags: u64,
+    /// Node ids it rebound to another Zenoh ID.
+    pub(crate) rebinds: u64,
+    /// Subscriber, queryable or token (un)declarations sourced at another router.
+    pub(crate) foreign_origins: u64,
+    /// Puts and deletes sourced at another router (or at an unknown node id).
+    pub(crate) foreign_pushes: u64,
+    /// Queries sourced at another router (or at an unknown node id).
+    pub(crate) foreign_requests: u64,
+    /// Link states of routers that have a live link with this router: echoes of what this
+    /// router sent the leaf, expected and ignored, not a contract violation.
+    pub(crate) live_peer_records: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LeafDrop {
+    ForeignRecord,
+    ForeignClaim,
+    MissingClaim,
+    GatewayFlag,
+    Rebind,
+    ForeignOrigin,
+    LivePeerRecord,
+}
+
+/// Data and queries from a leaf router dropped for their source.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LeafDataDrop {
+    Push = 0,
+    Request = 1,
+}
+
+impl LeafCounts {
+    /// Counts `kind`; returns whether it is its first occurrence on this link.
+    fn count(&mut self, kind: LeafDrop) -> bool {
+        let count = match kind {
+            LeafDrop::ForeignRecord => &mut self.foreign_records,
+            LeafDrop::ForeignClaim => &mut self.foreign_claims,
+            LeafDrop::MissingClaim => &mut self.missing_claims,
+            LeafDrop::GatewayFlag => &mut self.gateway_flags,
+            LeafDrop::Rebind => &mut self.rebinds,
+            LeafDrop::ForeignOrigin => &mut self.foreign_origins,
+            LeafDrop::LivePeerRecord => &mut self.live_peer_records,
+        };
+        *count += 1;
+        *count == 1
+    }
+
+    /// Whether anything other than echoes of live peers was dropped.
+    pub(crate) fn has_violations(&self) -> bool {
+        LeafCounts {
+            live_peer_records: 0,
+            ..*self
+        } != LeafCounts::default()
+    }
 }
 
 impl Link {
@@ -92,7 +166,61 @@ impl Link {
             zid,
             mappings: VecMap::new(),
             local_mappings: VecMap::new(),
+            leaf: LeafCounts::default(),
+            leaf_data: Default::default(),
         }
+    }
+
+    pub(crate) fn leaf_counts(&self) -> LeafCounts {
+        LeafCounts {
+            foreign_pushes: self.leaf_data[LeafDataDrop::Push as usize].load(Ordering::Relaxed),
+            foreign_requests: self.leaf_data[LeafDataDrop::Request as usize]
+                .load(Ordering::Relaxed),
+            ..self.leaf
+        }
+    }
+
+    /// Counts a put/delete or query from the leaf router of this link dropped for its source,
+    /// and logs its first occurrence at info level (later ones at debug level).
+    pub(crate) fn leaf_drop_data(&self, kind: LeafDataDrop, what: std::fmt::Arguments) {
+        if self.leaf_data[kind as usize].fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!(
+                leaf = %self.zid,
+                ?kind,
+                "Leaf router sent {} (dropped; first occurrence on this link, later ones are \
+                 logged at debug level and counted)",
+                what
+            );
+        } else {
+            tracing::debug!(leaf = %self.zid, ?kind, "Leaf router sent {} (dropped)", what);
+        }
+    }
+
+    /// Counts what the leaf router of this link announced beyond itself, and logs its first
+    /// occurrence of each kind at info level (later ones at debug level).
+    pub(crate) fn leaf_drop(&mut self, kind: LeafDrop, what: std::fmt::Arguments) {
+        if matches!(kind, LeafDrop::LivePeerRecord) {
+            self.leaf.count(kind);
+            tracing::trace!(leaf = %self.zid, "Leaf router echoed {} (ignored)", what);
+            return;
+        }
+        if self.leaf.count(kind) {
+            tracing::info!(
+                leaf = %self.zid,
+                ?kind,
+                "Leaf router announced {} (dropped; first occurrence on this link, later ones \
+                 are logged at debug level and counted)",
+                what
+            );
+        } else {
+            tracing::debug!(leaf = %self.zid, ?kind, "Leaf router announced {} (dropped)", what);
+        }
+    }
+
+    fn unset_zid_mapping(&mut self, psid: u64) {
+        let psid: usize = psid.try_into().unwrap();
+        self.mappings.remove(psid);
+        self.local_mappings.remove(psid);
     }
 
     #[inline]
@@ -154,6 +282,10 @@ pub(crate) struct Network {
     /// Tree roots whose children must all be reported as new by the next
     /// [`Network::compute_trees`]: removed nodes, whose index may be reused by another root.
     stale_roots: HashSet<NodeIndex>,
+    /// The routers of this network are leaves of this router (`gateway.south[].leaf_routers`):
+    /// from each link, only the state of its router, with only its link to this router, is
+    /// admitted. See [`Network::admit_leaf_link_states`].
+    leaf: bool,
 }
 
 impl Network {
@@ -201,7 +333,25 @@ impl Network {
             link_weights,
             stale_children: HashSet::new(),
             stale_roots: HashSet::new(),
+            leaf: false,
         }
+    }
+
+    /// Admit, from each link, only the state of its router with only its link to this router
+    /// (`gateway.south[].leaf_routers`). Set before any link is added.
+    pub(crate) fn set_leaf(&mut self) {
+        debug_assert!(self.links.is_empty());
+        self.leaf = true;
+    }
+
+    #[inline]
+    pub(crate) fn is_leaf(&self) -> bool {
+        self.leaf
+    }
+
+    #[inline]
+    pub(crate) fn get_link_mut(&mut self, id: usize) -> Option<&mut Link> {
+        self.links.get_mut(id)
     }
 
     pub(crate) fn update_link_weights(
@@ -385,8 +535,17 @@ impl Network {
         }
         if let Ok(mut msg) = self.make_msg(&idxs) {
             tracing::trace!("{} Send to {:?} {:?}", self.name, transport.get_zid(), msg);
-            if let Err(e) = transport.schedule(msg.as_mut()) {
-                tracing::debug!("{} Error sending LinkStateList: {}", self.name, e);
+            match transport.schedule(msg.as_mut()) {
+                Ok(true) => {}
+                // A blocking control message is only not queued when the transport has no link
+                // or is being closed as unresponsive (see `handle_push_result`): a new
+                // connection exchanges the full link state again.
+                Ok(false) => tracing::debug!(
+                    "{} LinkStateList not queued for {:?}: the transport has no link or is closing",
+                    self.name,
+                    transport.get_zid()
+                ),
+                Err(e) => tracing::debug!("{} Error sending LinkStateList: {}", self.name, e),
             }
         } else {
             tracing::error!("Failed to encode Linkstate message");
@@ -404,8 +563,16 @@ impl Network {
             if let Ok(msg) = self.make_msg(&idxs) {
                 if parameters(link) {
                     tracing::trace!("{} Send to {} {:?}", self.name, link.zid, msg);
-                    if let Err(e) = link.transport.schedule(msg.clone().as_mut()) {
-                        tracing::debug!("{} Error sending LinkStateList: {}", self.name, e);
+                    match link.transport.schedule(msg.clone().as_mut()) {
+                        Ok(true) => {}
+                        Ok(false) => tracing::debug!(
+                            "{} LinkStateList not queued for {}: the transport has no link or is closing",
+                            self.name,
+                            link.zid
+                        ),
+                        Err(e) => {
+                            tracing::debug!("{} Error sending LinkStateList: {}", self.name, e)
+                        }
                     }
                 }
             } else {
@@ -573,6 +740,186 @@ impl Network {
             .collect::<Vec<_>>()
     }
 
+    /// Leaf mode: of the `link_states` received on the link of the leaf router `src`, keep only
+    /// the state of `src`, with only its link to this router.
+    ///
+    /// Two passes, so that the order of the states in the list does not matter:
+    /// 1. node ids are bound to Zenoh IDs only for `src` and this router (a node id rebound to
+    ///    another router is unbound, so that a stale translation cannot be reused);
+    /// 2. the state of `src` is admitted: its links to other routers are dropped, it is never a
+    ///    gateway, and if it does not claim its link to this router, the live link stands for it.
+    ///    The state of this router is never admitted (its node id binding is kept: `src` uses it
+    ///    to name its link to this router). Every other state is dropped; the states of routers
+    ///    that have a live link with this router are echoes of what this router sent, and are not
+    ///    counted.
+    ///
+    /// Everything dropped is counted on the link ([`LeafCounts`]).
+    fn admit_leaf_link_states(
+        &mut self,
+        link_states: Vec<LinkState>,
+        src: ZenohIdProto,
+    ) -> Vec<LocalLinkState> {
+        let own_idx = self.idx;
+        let own = self.graph[own_idx].zid;
+        let own_weight = self.graph[own_idx]
+            .links
+            .get(&src)
+            .copied()
+            .unwrap_or_default();
+        // The other routers this router has a live link with: a leaf echoes their states back
+        // (it learnt them from this router), which is expected and not counted.
+        let live: HashSet<ZenohIdProto> = self
+            .links
+            .values()
+            .map(|link| link.zid)
+            .filter(|zid| *zid != src)
+            .collect();
+        let graph = &self.graph;
+        let Some(link) = self.links.values_mut().find(|link| link.zid == src) else {
+            tracing::error!(
+                "{} Received LinkStateList from unknown link {}",
+                self.name,
+                src
+            );
+            return Vec::default();
+        };
+
+        // A psid that this one list gives to two different Zenoh IDs is ambiguous: it is unbound
+        // and the records that use it are dropped, whatever their order in the list.
+        let mut explicit: HashMap<u64, ZenohIdProto> = HashMap::new();
+        let mut conflicts: HashSet<u64> = HashSet::new();
+        for ls in &link_states {
+            if let Some(zid) = ls.zid {
+                if *explicit.entry(ls.psid).or_insert(zid) != zid {
+                    conflicts.insert(ls.psid);
+                }
+            }
+        }
+        for psid in &conflicts {
+            if link.get_zid(psid).is_some() {
+                link.unset_zid_mapping(*psid);
+            }
+            link.leaf_drop(
+                LeafDrop::Rebind,
+                format_args!("node id {} given to two routers in one list", psid),
+            );
+        }
+
+        for ls in &link_states {
+            let Some(zid) = ls.zid else { continue };
+            if conflicts.contains(&ls.psid) {
+                continue;
+            }
+            let bound = link.get_zid(&ls.psid).copied();
+            if zid == src || zid == own {
+                if bound.is_some_and(|bound| bound != zid) {
+                    link.leaf_drop(
+                        LeafDrop::Rebind,
+                        format_args!("node id {} rebound to {}", ls.psid, zid),
+                    );
+                }
+                link.set_zid_mapping(ls.psid, zid);
+                let local = if zid == own {
+                    Some(own_idx)
+                } else {
+                    graph.node_indices().find(|idx| graph[*idx].zid == zid)
+                };
+                if let Some(idx) = local {
+                    link.set_local_psid_mapping(ls.psid, idx.index() as u64);
+                }
+            } else if bound.is_some() {
+                link.unset_zid_mapping(ls.psid);
+                link.leaf_drop(
+                    LeafDrop::Rebind,
+                    format_args!("node id {} rebound to the other router {}", ls.psid, zid),
+                );
+            }
+        }
+
+        let mut admitted = Vec::new();
+        for ls in link_states {
+            if conflicts.contains(&ls.psid) {
+                link.leaf_drop(
+                    LeafDrop::ForeignRecord,
+                    format_args!("a link state with the ambiguous node id {}", ls.psid),
+                );
+                continue;
+            }
+            let zid = ls.zid.or_else(|| link.get_zid(&ls.psid).copied());
+            if zid == Some(own) {
+                continue;
+            }
+            if let Some(zid) = zid.filter(|zid| live.contains(zid)) {
+                link.leaf_drop(
+                    LeafDrop::LivePeerRecord,
+                    format_args!("the link state of the live peer {}", zid),
+                );
+                continue;
+            }
+            if zid != Some(src) {
+                match ls.zid {
+                    Some(zid) => link.leaf_drop(
+                        LeafDrop::ForeignRecord,
+                        format_args!("the link state of the other router {}", zid),
+                    ),
+                    None => link.leaf_drop(
+                        LeafDrop::ForeignRecord,
+                        format_args!("a link state with the unknown node id {}", ls.psid),
+                    ),
+                }
+                continue;
+            }
+
+            let mut links = HashMap::with_capacity(1);
+            for (i, psid) in ls.links.iter().enumerate() {
+                match link.get_zid(psid) {
+                    Some(dst) if *dst == own => {
+                        let weight = ls
+                            .link_weights
+                            .as_ref()
+                            .and_then(|w| w.get(i))
+                            .map(|w| LinkEdgeWeight::from_raw(*w))
+                            .unwrap_or_default();
+                        links.insert(own, weight);
+                    }
+                    Some(dst) => {
+                        let dst = *dst;
+                        link.leaf_drop(
+                            LeafDrop::ForeignClaim,
+                            format_args!("a link to the other router {}", dst),
+                        )
+                    }
+                    None => link.leaf_drop(
+                        LeafDrop::ForeignClaim,
+                        format_args!("a link to the unknown node id {}", psid),
+                    ),
+                }
+            }
+            if links.is_empty() {
+                link.leaf_drop(
+                    LeafDrop::MissingClaim,
+                    format_args!(
+                        "its link state without its link to this router (sn {})",
+                        ls.sn
+                    ),
+                );
+                links.insert(own, own_weight);
+            }
+            if ls.is_gateway {
+                link.leaf_drop(LeafDrop::GatewayFlag, format_args!("itself as a gateway"));
+            }
+            admitted.push(LocalLinkState {
+                sn: ls.sn,
+                zid: src,
+                whatami: ls.whatami.unwrap_or(WhatAmI::Router),
+                locators: ls.locators,
+                links,
+                is_gateway: false,
+            });
+        }
+        admitted
+    }
+
     fn process_singlehop_gossip_linkstate(&mut self, link_states: Vec<LocalLinkState>) -> Changes {
         let mut changes = Changes::default();
 
@@ -715,7 +1062,11 @@ impl Network {
     ) -> Changes {
         tracing::trace!("{} Received from {} raw: {:?}", self.name, src, link_states);
 
-        let link_states = self.convert_to_local_link_states(link_states, src);
+        let link_states = if self.leaf {
+            self.admit_leaf_link_states(link_states, src)
+        } else {
+            self.convert_to_local_link_states(link_states, src)
+        };
 
         for link_state in &link_states {
             tracing::trace!(

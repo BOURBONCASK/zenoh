@@ -308,6 +308,22 @@
   ///   period is a debounce chosen from measurements (such episodes lasted up to a few seconds),
   ///   not a bound: a router still transit after it is not necessarily mis-wired, and a router that
   ///   really is a transit router keeps missing what is withheld for that long.
+  /// An element of `gateway.south` may also set `leaf_routers: true` (default `false`, read at
+  /// start only): the routers of that subregion are leaves whose only uplink is this router. This
+  /// router then keeps, from each of them, only its own link state with its link to this router
+  /// (the live connection stands for that link if the state does not claim it), and only the
+  /// subscribers, queryables, tokens, puts, deletes and queries it sources. Link states of other
+  /// routers are dropped on receipt; declarations, data and queries that reach the dispatcher
+  /// with another source are dropped before any resource is created or route selected (a dropped
+  /// query gets a final response). Only live, directly connected routers can then have an edge
+  /// to this router, so a gone router cannot be kept alive by the stale link states of others;
+  /// on close, a router's node is removed and the existing ownership cleanup applies. Decisions
+  /// at these checks are counted and logged (logs only; interceptor rejects are not counted).
+  /// Not checked: a transit router in such a subregion loses the entities, data and queries of
+  /// the routers behind it here, and a router connected to several routers with this option may
+  /// have its data and queries forwarded by each of them. The message format is unchanged, but
+  /// what this router forwards is built from the kept state. Routers that do not know the field
+  /// refuse a configuration that contains it, even set to `false`.
   /// Example:
   ///   south: [{
   ///     filters: [{ modes: ["router"], region_names: ["edge"] }],
