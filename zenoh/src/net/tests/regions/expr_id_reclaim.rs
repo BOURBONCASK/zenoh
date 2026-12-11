@@ -631,6 +631,8 @@ fn should_release_an_id_that_only_a_forwarded_current_interest_allocated_after_i
 fn should_release_an_id_that_only_a_forwarded_current_interest_allocated_after_its_rejection() {
     try_init_tracing_subscriber();
     let (_client, north, session) = client_with_north_face();
+    // far beyond the wait for the DeclareFinal: only the rejection can end the interest in time
+    zwrite!(session.face.tables.tables).data.interests_timeout = Duration::from_secs(600);
     let (id, interest) = forward_current_interest(&north, &session);
 
     north.face.reject_interest(interest);
@@ -642,11 +644,25 @@ fn should_release_an_id_that_only_a_forwarded_current_interest_allocated_after_i
     assert_eq!(local_id(&north, "x/y"), None);
 }
 
+/// Ends the timer tasks of the current interests pending on `face`, so that its close ends them
+/// itself. Otherwise the close cancels both tokens of each task, and either the task or the close
+/// may end the interest.
+fn stop_interest_timers(face: &MockFace) {
+    {
+        let _tables = zread!(face.face.tables.tables);
+        for interest in face.face.state.pending_current_interests.values() {
+            interest.cancellation_token.cancel();
+        }
+    }
+    std::thread::sleep(Duration::from_millis(100));
+}
+
 #[test]
 fn should_unlink_the_key_of_a_current_interest_pending_on_a_face_that_closes() {
     try_init_tracing_subscriber();
     let (_client, north, session) = client_with_north_face();
     forward_current_interest(&north, &session);
+    stop_interest_timers(&north);
 
     north
         .demux
@@ -656,6 +672,110 @@ fn should_unlink_the_key_of_a_current_interest_pending_on_a_face_that_closes() {
 
     assert_eq!(session.recorder().declare_finals().len(), 1);
     assert!(Resource::get_resource(&root(&session), "x/y").is_none());
+}
+
+/// Whether `face` still waits for the reply to a current interest it forwarded.
+fn has_pending_current_interests(face: &MockFace) -> bool {
+    let _tables = zread!(face.face.tables.tables);
+    !face.face.state.pending_current_interests.is_empty()
+}
+
+#[test]
+fn should_release_the_id_of_a_current_interest_whose_requester_closed_once_it_timed_out() {
+    try_init_tracing_subscriber();
+    let (client, north, session) = client_with_north_face();
+    zwrite!(session.face.tables.tables).data.interests_timeout = Duration::from_millis(200);
+    let (id, _) = forward_current_interest(&north, &session);
+
+    session.face.send_close(); // no `Interest::Final`
+    let after_the_close = has_pending_current_interests(&north);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while has_pending_current_interests(&north) {
+        assert!(Instant::now() < deadline, "the interest did not time out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let other = client.new_session();
+    age_then_unrelated_cleanups(&other, 2);
+    age_then_unrelated_cleanups(&other, 2);
+
+    // the close of the requester does not end the forwarded interest: its timeout does
+    assert!(after_the_close);
+    assert!(undeclared_ids(&north).contains(&id));
+    assert_eq!(local_id(&north, "x/y"), None);
+}
+
+/// Known gap, older than the release of ids: a requester that closes without the `Final` of its
+/// current-future interest leaves the future interest forwarded north, which keeps its key and
+/// id for as long as the north face is open. This records that behaviour; ending a closing
+/// face's interests as its `Final` would is a separate change.
+#[test]
+fn should_keep_the_forwarded_future_interest_of_a_requester_that_closed_without_its_final() {
+    try_init_tracing_subscriber();
+    let (client, north, session) = client_with_north_face();
+    session.interest(
+        1,
+        InterestMode::CurrentFuture,
+        InterestOptions::TOKENS,
+        "x/y",
+    );
+    let id = local_id(&north, "x/y").expect("the interest is forwarded with an id");
+    north.declare_final(forwarded_interest_id(&north));
+
+    session.face.send_close(); // no `Interest::Final`
+    let other = client.new_session();
+    age_then_unrelated_cleanups(&other, 2);
+    age_then_unrelated_cleanups(&other, 2);
+
+    assert!(north
+        .recorder()
+        .interests()
+        .iter()
+        .all(|interest| interest.mode != InterestMode::Final));
+    assert!(!undeclared_ids(&north).contains(&id));
+    assert_eq!(local_id(&north, "x/y"), Some(id));
+}
+
+#[test]
+fn should_unlink_the_key_of_a_current_interest_resolved_without_forwarding() {
+    try_init_tracing_subscriber();
+    let router = Harness::new_router();
+    let client = client_face(&router);
+
+    client.interest(1, InterestMode::Current, InterestOptions::TOKENS, "q/r/s");
+
+    assert_eq!(client.recorder().declare_finals().len(), 1);
+    assert!(Resource::get_resource(&root(&client), "q/r/s").is_none());
+}
+
+#[test]
+fn should_release_a_mapped_prefix_once_a_face_with_two_pending_wildcard_interests_closed() {
+    let (_peer, routers, session) = peer_with_router_faces(2);
+    map_then_release_holder(&session, "a/b");
+    session.interest(1, InterestMode::Current, InterestOptions::TOKENS, "a/b/*/c");
+    session.interest(2, InterestMode::Current, InterestOptions::TOKENS, "a/b/*/d");
+    let (closing, surviving) = if routers[0].recorder().interests().len() == 2 {
+        (&routers[0], &routers[1])
+    } else {
+        (&routers[1], &routers[0])
+    };
+    assert_eq!(closing.recorder().interests().len(), 2);
+    let id = local_id(surviving, "a/b").unwrap();
+    stop_interest_timers(closing);
+
+    closing
+        .demux
+        .as_ref()
+        .expect("a face of the harness has a DeMux")
+        .closed();
+    age_then_unrelated_cleanups(&session, 2);
+    age_then_unrelated_cleanups(&session, 2);
+
+    // both pending interests ended with the face: the wildcard keys and `a/b/*` are unlinked, and
+    // `a/b`, mapped only on the surviving face, is released there
+    let root = root(&session);
+    assert!(Resource::get_resource(&root, "a/b/*").is_none());
+    assert!(undeclared_ids(surviving).contains(&id));
+    assert_eq!(local_id(surviving, "a/b"), None);
 }
 
 #[test]

@@ -338,11 +338,22 @@ impl Face {
                 }
             }
 
+            let resolved = matches!(
+                route_interest_res,
+                RouteInterestResult::ResolvedCurrentInterest
+            );
+
             if msg.mode.is_future() {
                 hats[region].register_interest(ctx.reborrow(), msg, res);
+            } else if resolved {
+                // Answered here, with no pending interest to hold the key: queue it, or unlink it
+                // if nothing else holds it.
+                if let Some(mut res) = res {
+                    Resource::clean_without_examination(&mut res);
+                }
             }
 
-            if let RouteInterestResult::ResolvedCurrentInterest = route_interest_res {
+            if resolved {
                 hats[region].send_declare_final(ctx.reborrow(), msg.id, &src);
             }
         });
