@@ -17,20 +17,20 @@
 //! direction, for the minimum age; a released id is reused only after the minimum age again.
 //!
 //! Time is driven by the tables' test clock and examination turns are run explicitly, so no test
-//! sleeps.
+//! sleeps, except to wait for the timeout or rejection task of a pending interest.
 
 use std::{
     sync::{Arc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use zenoh_buffers::buffer::SplitBuffer;
-use zenoh_core::zread;
+use zenoh_core::{zread, zwrite};
 use zenoh_protocol::{
     core::{Bound, ExprId, Region, WhatAmI, WireExpr, EMPTY_EXPR_ID},
     network::{
         declare::queryable::ext::QueryableInfoType,
-        interest::{InterestMode, InterestOptions},
+        interest::{InterestId, InterestMode, InterestOptions},
         response, Mapping, Response, ResponseFinal,
     },
     zenoh::{query::ConsolidationMode, Put, Reply, ResponseBody},
@@ -481,6 +481,43 @@ fn should_release_a_parent_id_once_a_closed_face_that_aliased_its_unmapped_child
     assert_eq!(local_id(&mapped, "a/b"), None);
 }
 
+#[test]
+fn should_keep_the_mapped_ancestor_of_a_closed_face_s_sibling_keys_as_before() {
+    try_init_tracing_subscriber();
+    let router = Harness::new_router();
+    let mapped = client_face(&router);
+    mapped.interest(
+        1,
+        InterestMode::Future,
+        InterestOptions::KEYEXPRS + InterestOptions::TOKENS,
+        "a/**",
+    );
+    let other = client_face(&router);
+    let session = router.new_session();
+    map_then_release_holder(&session, "a");
+    let id = local_id(&mapped, "a").unwrap();
+    other.declare_keyexpr(None, 1, "a/b/c");
+    other.declare_keyexpr(None, 2, "a/b/d");
+    age_then_unrelated_cleanups(&session, 2);
+
+    other
+        .demux
+        .as_ref()
+        .expect("a face of the harness has a DeMux")
+        .closed();
+    age_then_unrelated_cleanups(&session, 2);
+    age_then_unrelated_cleanups(&session, 2);
+
+    // one id per key: the close unlinks both children but, as before this change, keeps their
+    // parent `a/b` until all of them were cleaned, so `a` keeps a child and its id
+    let root = root(&session);
+    assert!(Resource::get_resource(&root, "a/b/c").is_none());
+    assert!(Resource::get_resource(&root, "a/b/d").is_none());
+    assert!(Resource::get_resource(&root, "a/b").is_some());
+    assert_eq!(undeclared_ids(&mapped), Vec::<ExprId>::new());
+    assert_eq!(local_id(&mapped, "a"), Some(id));
+}
+
 /// A client node and the router face north of it, which records what the client sends.
 fn client_with_north_face() -> (Harness, MockFace, MockFace) {
     let client = Harness::new_client();
@@ -494,16 +531,163 @@ fn client_with_north_face() -> (Harness, MockFace, MockFace) {
     (client, north, session)
 }
 
+/// The id of the interest `north` was sent last.
+fn forwarded_interest_id(north: &MockFace) -> InterestId {
+    north
+        .recorder()
+        .interests()
+        .last()
+        .expect("the interest is forwarded")
+        .id
+}
+
+/// Forwards a current token interest for `x/y` from `session` to `north`. Returns the id our node
+/// declared to `north` for `x/y` and the id of the forwarded interest.
+fn forward_current_interest(north: &MockFace, session: &MockFace) -> (ExprId, InterestId) {
+    session.interest(1, InterestMode::Current, InterestOptions::TOKENS, "x/y");
+    let id = local_id(north, "x/y").expect("the interest is forwarded with an id");
+    (id, forwarded_interest_id(north))
+}
+
+/// Waits for the timeout or rejection task of a pending current interest to answer `session`.
+fn wait_for_declare_final(session: &MockFace) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while session.recorder().declare_finals().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "no DeclareFinal for the interest"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The reply to a pending current interest comes after aged examinations and addresses this node
+/// with the id the interest was forwarded with: the id is kept while the interest is pending, the
+/// reply resolves, and the id is released after the reply-side final.
+fn assert_a_late_reply_resolves_then_the_id_is_released(north: &MockFace, session: &MockFace) {
+    let (id, interest) = forward_current_interest(north, session);
+    age_then_unrelated_cleanups(session, 2);
+    age_then_unrelated_cleanups(session, 2);
+    let while_pending = (local_id(north, "x/y"), undeclared_ids(north).contains(&id));
+
+    north.declare_token(Some(interest), 7, receiver(id));
+    north.declare_final(interest);
+    let answered = (
+        session.recorder().tokens().len(),
+        session.recorder().declare_finals().len(),
+    );
+    age_then_unrelated_cleanups(session, 2);
+    age_then_unrelated_cleanups(session, 2);
+
+    assert_eq!(while_pending, (Some(id), false));
+    assert_eq!(answered, (1, 1));
+    assert!(undeclared_ids(north).contains(&id));
+    assert_eq!(local_id(north, "x/y"), None);
+}
+
 #[test]
-fn should_release_an_id_that_only_a_forwarded_current_interest_allocated() {
+fn should_resolve_a_late_reply_to_a_current_interest_a_client_forwarded() {
     try_init_tracing_subscriber();
     let (_client, north, session) = client_with_north_face();
-    session.interest(1, InterestMode::Current, InterestOptions::TOKENS, "x/y");
+    assert_a_late_reply_resolves_then_the_id_is_released(&north, &session);
+}
+
+#[test]
+fn should_resolve_a_late_reply_to_a_current_interest_a_peer_forwarded() {
+    let (_peer, routers, session) = peer_with_router_faces(1);
+    assert_a_late_reply_resolves_then_the_id_is_released(&routers[0], &session);
+}
+
+#[test]
+fn should_release_an_id_that_only_a_forwarded_current_interest_allocated_after_its_final() {
+    try_init_tracing_subscriber();
+    let (_client, north, session) = client_with_north_face();
+    let (id, interest) = forward_current_interest(&north, &session);
+
+    north.declare_final(interest);
+    age_then_unrelated_cleanups(&session, 2);
+    age_then_unrelated_cleanups(&session, 2);
+
+    assert!(undeclared_ids(&north).contains(&id));
+    assert_eq!(local_id(&north, "x/y"), None);
+}
+
+#[test]
+fn should_release_an_id_that_only_a_forwarded_current_interest_allocated_after_its_timeout() {
+    try_init_tracing_subscriber();
+    let (_client, north, session) = client_with_north_face();
+    zwrite!(session.face.tables.tables).data.interests_timeout = Duration::from_millis(100);
+    let (id, _) = forward_current_interest(&north, &session);
+
+    wait_for_declare_final(&session);
+    age_then_unrelated_cleanups(&session, 2);
+    age_then_unrelated_cleanups(&session, 2);
+
+    assert!(undeclared_ids(&north).contains(&id));
+    assert_eq!(local_id(&north, "x/y"), None);
+}
+
+#[test]
+fn should_release_an_id_that_only_a_forwarded_current_interest_allocated_after_its_rejection() {
+    try_init_tracing_subscriber();
+    let (_client, north, session) = client_with_north_face();
+    let (id, interest) = forward_current_interest(&north, &session);
+
+    north.face.reject_interest(interest);
+    wait_for_declare_final(&session);
+    age_then_unrelated_cleanups(&session, 2);
+    age_then_unrelated_cleanups(&session, 2);
+
+    assert!(undeclared_ids(&north).contains(&id));
+    assert_eq!(local_id(&north, "x/y"), None);
+}
+
+#[test]
+fn should_unlink_the_key_of_a_current_interest_pending_on_a_face_that_closes() {
+    try_init_tracing_subscriber();
+    let (_client, north, session) = client_with_north_face();
+    forward_current_interest(&north, &session);
+
+    north
+        .demux
+        .as_ref()
+        .expect("a face of the harness has a DeMux")
+        .closed();
+
+    assert_eq!(session.recorder().declare_finals().len(), 1);
+    assert!(Resource::get_resource(&root(&session), "x/y").is_none());
+}
+
+#[test]
+fn should_keep_the_id_of_a_current_future_interest_withdrawn_before_its_reply() {
+    try_init_tracing_subscriber();
+    let (_client, north, session) = client_with_north_face();
+    session.interest(
+        1,
+        InterestMode::CurrentFuture,
+        InterestOptions::TOKENS,
+        "x/y",
+    );
     let id = local_id(&north, "x/y").expect("the interest is forwarded with an id");
+    let interest = forwarded_interest_id(&north);
 
+    session.interest(1, InterestMode::Final, InterestOptions::empty(), "x/y");
+    age_then_unrelated_cleanups(&session, 2);
+    age_then_unrelated_cleanups(&session, 2);
+    let while_pending = (
+        local_id(&north, "x/y"),
+        undeclared_ids(&north).contains(&id),
+    );
+    north.declare_token(Some(interest), 7, receiver(id));
+    north.declare_final(interest);
+    let answered = session.recorder().tokens().len();
+    // the reply of a current-future interest is registered as a token of `north`
+    north.undeclare_token(7);
     age_then_unrelated_cleanups(&session, 2);
     age_then_unrelated_cleanups(&session, 2);
 
+    assert_eq!(while_pending, (Some(id), false));
+    assert_eq!(answered, 1);
     assert!(undeclared_ids(&north).contains(&id));
     assert_eq!(local_id(&north, "x/y"), None);
 }
