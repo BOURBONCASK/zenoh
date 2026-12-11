@@ -348,6 +348,7 @@ impl HatInterestTrait for Hat {
                         interest: interest.clone(),
                         cancellation_token,
                         rejection_token,
+                        res: res.clone(),
                     },
                 );
                 CurrentInterestCleanup::spawn_interest_clean_up_task(

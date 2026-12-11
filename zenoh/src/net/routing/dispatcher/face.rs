@@ -865,9 +865,10 @@ impl Primitives for Face {
         finalize_pending_queries(&self.tables, &mut state);
         let mut declares = vec![];
         let ctrl_lock = zlock!(self.tables.ctrl_lock);
-        finalize_pending_interests(&self.tables, &mut state, &mut |p, m| {
-            declares.push((p.clone(), m))
-        });
+        let held_by_pending_interests =
+            finalize_pending_interests(&self.tables, &mut state, &mut |p, m| {
+                declares.push((p.clone(), m))
+            });
         let mut wtables = zwrite!(self.tables.tables);
         let tables = &mut *wtables;
 
@@ -975,8 +976,9 @@ impl Primitives for Face {
             }
         }
 
-        // One reference per resource: the other ids the closing face declared for the same
-        // resource are dropped before its clean, which can then unlink it.
+        // One reference per resource, so that the other ids the closing face declared for the
+        // same resource do not keep it from being unlinked. All of them are kept until every one
+        // has been cleaned, as before.
         let mut remote_resources = HashMap::new();
         for res in ctx.src_face.remote_mappings.values() {
             remote_resources
@@ -984,10 +986,11 @@ impl Primitives for Face {
                 .or_insert_with(|| res.clone());
         }
         get_mut_unchecked(ctx.src_face).remote_mappings.clear();
-        for mut res in remote_resources.into_values() {
-            get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
-            Resource::clean_without_examination(&mut res);
+        for res in remote_resources.values_mut() {
+            get_mut_unchecked(res).face_ctxs.remove(&src_fid);
+            Resource::clean_without_examination(res);
         }
+        drop(remote_resources);
 
         for res in local_mappings.values_mut() {
             get_mut_unchecked(res).face_ctxs.remove(&src_fid);
@@ -1002,6 +1005,17 @@ impl Primitives for Face {
             }
         }
         get_mut_unchecked(ctx.src_face).local_interests.clear();
+
+        // The keys held by the current interests pending on the closing face, once per resource.
+        let mut held_resources = HashMap::new();
+        for res in held_by_pending_interests {
+            held_resources.entry(Arc::as_ptr(&res)).or_insert(res);
+        }
+        for res in held_resources.values_mut() {
+            get_mut_unchecked(res).face_ctxs.remove(&src_fid);
+            Resource::clean_without_examination(res);
+        }
+        drop(held_resources);
 
         hats[region].close_face(ctx);
 
