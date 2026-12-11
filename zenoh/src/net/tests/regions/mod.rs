@@ -32,6 +32,7 @@ mod interest;
 mod leaf_overlap;
 mod leaf_owner_loss;
 mod leaf_routers;
+mod leaf_snapshot_echo;
 mod nodeidx_reuse;
 mod oam;
 mod owner_loss;
