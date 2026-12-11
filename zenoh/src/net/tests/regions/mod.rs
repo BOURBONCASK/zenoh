@@ -26,11 +26,13 @@ mod adminspace;
 mod declaration_scope;
 mod declare;
 mod expr_id;
+mod expr_id_reclaim;
 mod forwarding;
 mod interest;
 mod leaf_routers;
 mod nodeidx_reuse;
 mod oam;
+mod owner_loss;
 
 use std::{
     any::Any,
@@ -830,6 +832,7 @@ pub(crate) struct HarnessBuilder {
     start_adminspace: bool,
     manual_tree_computation: bool,
     gateway: Option<String>,
+    without_queryable_list_fix: bool,
 }
 
 impl HarnessBuilder {
@@ -842,6 +845,7 @@ impl HarnessBuilder {
             start_adminspace: false,
             manual_tree_computation: false,
             gateway: None,
+            without_queryable_list_fix: false,
         }
     }
 
@@ -899,12 +903,24 @@ impl HarnessBuilder {
         self
     }
 
+    /// Make this router list its queryables as a router did before the fix of
+    /// `unregister_queryable` in the router hat (default: `false`): a stand-in for a router of
+    /// an earlier build, to test it next to routers of this one. Nothing else differs.
+    pub(crate) fn without_queryable_list_fix(mut self, value: bool) -> Self {
+        self.without_queryable_list_fix = value;
+        self
+    }
+
     /// Consume this builder and produce a [`Harness`].
     pub(crate) fn build(self) -> Harness {
         let manual_tree_computation = self.manual_tree_computation;
+        let without_queryable_list_fix = self.without_queryable_list_fix;
         let harness = self.build_harness();
         if manual_tree_computation {
             harness.with_router_hats(|hat, _| hat.set_manual_tree_computation(true));
+        }
+        if without_queryable_list_fix {
+            harness.with_router_hats(|hat, _| hat.set_without_queryable_list_fix(true));
         }
         harness
     }
@@ -1222,6 +1238,24 @@ impl EstablishedConnection {
 
             out
         })
+    }
+
+    /// Forward all pending messages **from A to B**, declarations first: the order in which a
+    /// faster Control lane can deliver them, ahead of data sent before them.
+    pub(crate) fn fwd_declares_first(&mut self) -> Vec<Message> {
+        let pending = self
+            .a2b
+            .recorder()
+            .with_messages(|msgs| msgs[self.nfwd..].to_vec());
+        self.nfwd += pending.len();
+        let (mut out, others): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|msg| matches!(msg, Message::Declare(_)));
+        out.extend(others);
+        for msg in &out {
+            Self::inject(&self.b2a, msg);
+        }
+        out
     }
 
     /// Bi-directionally forward all pending messages, i.e. **from A to B and from B to A**.

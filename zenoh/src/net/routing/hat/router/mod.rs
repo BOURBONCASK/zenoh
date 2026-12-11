@@ -139,6 +139,10 @@ pub(crate) struct Hat {
     /// [`Hat::compute_trees_now`] itself.
     #[cfg(test)]
     manual_tree_computation: bool,
+    /// Tests only: list queryables as a router did before the fix in `unregister_queryable`,
+    /// to test a router of an earlier build next to routers of this one.
+    #[cfg(test)]
+    without_queryable_list_fix: bool,
 }
 
 /// The scoped faces that are a transit next hop towards a router outside of their scope, see
@@ -184,6 +188,8 @@ impl Hat {
             disable_async_tree_computation: false,
             #[cfg(test)]
             manual_tree_computation: false,
+            #[cfg(test)]
+            without_queryable_list_fix: false,
         }
     }
 
@@ -195,6 +201,11 @@ impl Hat {
     #[cfg(all(test, feature = "test"))]
     pub(crate) fn set_manual_tree_computation(&mut self, value: bool) {
         self.manual_tree_computation = value;
+    }
+
+    #[cfg(all(test, feature = "test"))]
+    pub(crate) fn set_without_queryable_list_fix(&mut self, value: bool) {
+        self.without_queryable_list_fix = value;
     }
 
     #[cfg(all(test, feature = "test"))]
@@ -771,24 +782,43 @@ impl Hat {
         net.get_link_from_zid(zid).map(|link| link.leaf_counts())
     }
 
+    /// Forgets the entities of `removed_routers`, and returns the resources that this region no
+    /// longer owns: those that lost their last entity of a router other than this one (`zid`).
+    ///
+    /// The entity of this router itself, if there is one, is its copy of an entity that another
+    /// region owns (see the `propagate_*` methods). It does not make this region an owner (see
+    /// the `remote_*_of` methods), and it stays. With the resources returned, the dispatcher
+    /// takes back what this router gave the other regions on behalf of this one, as it does
+    /// after an undeclaration.
+    ///
+    /// Queryables do not follow this rule yet, see the note below.
     fn unregister_router_entities(
         &mut self,
+        zid: &ZenohIdProto,
         removed_routers: HashSet<ZenohIdProto>,
     ) -> UnregisterFaceEntitiesResult {
         let mut removed_subscribers = HashSet::new();
         for mut res in self.router_subs.iter().cloned().collect_vec() {
-            self.res_hat_mut(&mut res)
-                .router_subs
-                .retain(|router| !removed_routers.contains(router));
-
-            if self.res_hat(&res).router_subs.is_empty() {
-                self.router_subs.retain(|r| !Arc::ptr_eq(r, &res));
-                removed_subscribers.insert(res);
+            let subs = &mut self.res_hat_mut(&mut res).router_subs;
+            let len = subs.len();
+            subs.retain(|router| !removed_routers.contains(router));
+            if subs.len() == len || subs.iter().any(|router| router != zid) {
+                continue;
             }
+
+            if subs.is_empty() {
+                self.router_subs.retain(|r| !Arc::ptr_eq(r, &res));
+            }
+            removed_subscribers.insert(res);
         }
 
         let mut removed_queryables = HashSet::new();
         for mut res in self.router_qabls.iter().cloned().collect_vec() {
+            // NOTE: a resource that keeps the queryable of this router itself is not returned
+            // yet. Returning it makes this router, and the routers after it, undeclare their
+            // copies. A router without the fix of `unregister_queryable` (a resource stays listed
+            // with the queryable of the router itself) then no longer announces its own queryable
+            // to the routers that join later.
             self.res_hat_mut(&mut res)
                 .router_qabls
                 .retain(|router, _| !removed_routers.contains(router));
@@ -801,14 +831,17 @@ impl Hat {
 
         let mut removed_tokens = HashSet::new();
         for mut res in self.router_tokens.iter().cloned().collect_vec() {
-            self.res_hat_mut(&mut res)
-                .router_tokens
-                .retain(|router| !removed_routers.contains(router));
-
-            if self.res_hat(&res).router_tokens.is_empty() {
-                self.router_tokens.retain(|r| !Arc::ptr_eq(r, &res));
-                removed_tokens.insert(res);
+            let tokens = &mut self.res_hat_mut(&mut res).router_tokens;
+            let len = tokens.len();
+            tokens.retain(|router| !removed_routers.contains(router));
+            if tokens.len() == len || tokens.iter().any(|router| router != zid) {
+                continue;
             }
+
+            if tokens.is_empty() {
+                self.router_tokens.retain(|r| !Arc::ptr_eq(r, &res));
+            }
+            removed_tokens.insert(res);
         }
 
         UnregisterFaceEntitiesResult {
@@ -1052,7 +1085,7 @@ impl HatBaseTrait for Hat {
                     removed_subscribers,
                     removed_queryables,
                     removed_tokens,
-                } = self.unregister_router_entities(removed_routers);
+                } = self.unregister_router_entities(&ctx.tables.zid, removed_routers);
 
                 let region = self.region();
 
@@ -1073,7 +1106,7 @@ impl HatBaseTrait for Hat {
                         for hat in hats.values_mut() {
                             hat.unpropagate_subscriber(ctx.reborrow(), res.clone());
                         }
-                        Resource::clean(&mut res);
+                        Resource::clean_without_examination(&mut res);
                     } else if let [last_owner] = &mut *remaining {
                         last_owner
                             .unpropagate_last_non_owned_subscriber(ctx.reborrow(), res.clone())
@@ -1096,7 +1129,7 @@ impl HatBaseTrait for Hat {
                             for hat in hats.values_mut() {
                                 hat.unpropagate_queryable(ctx.reborrow(), res.clone());
                             }
-                            Resource::clean(&mut res);
+                            Resource::clean_without_examination(&mut res);
                         }
                         [(last_owner, _)] => hats[last_owner]
                             .unpropagate_last_non_owned_queryable(ctx.reborrow(), res.clone()),
@@ -1125,11 +1158,14 @@ impl HatBaseTrait for Hat {
                         for hat in hats.values_mut() {
                             hat.unpropagate_token(ctx.reborrow(), res.clone());
                         }
-                        Resource::clean(&mut res);
+                        Resource::clean_without_examination(&mut res);
                     } else if let [last_owner] = &mut *remaining {
                         last_owner.unpropagate_last_non_owned_token(ctx.reborrow(), res.clone())
                     }
                 }
+
+                // the cleans above examined no candidate: one turn for the whole removal
+                Resource::examine_expr_id_candidates(&ctx.tables.root_res);
 
                 hats[region]
                     .as_any_mut()
@@ -1327,6 +1363,6 @@ impl HatTrait for Hat {
             .map(|(_, node)| node)
             .collect::<HashSet<_>>();
 
-        self.unregister_router_entities(removed_routers)
+        self.unregister_router_entities(&ctx.tables.zid, removed_routers)
     }
 }
