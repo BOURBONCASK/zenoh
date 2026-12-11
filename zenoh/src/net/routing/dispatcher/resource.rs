@@ -19,7 +19,11 @@ use std::{
     fmt::Debug,
     hash::{Hash, Hasher},
     ops::{Deref, DerefMut},
-    sync::{Arc, RwLock, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock, Weak,
+    },
+    time::{Duration, Instant},
 };
 
 use zenoh_collections::{IntHashMap, IntHashSet, SingleOrBoxHashSet};
@@ -373,6 +377,69 @@ impl HatResourceContext {
     }
 }
 
+/// How long the ids this node declared for a resource must go unused before they are released,
+/// and how long a released id waits before it is handed out again.
+///
+/// This narrows, but does not close, the window in which a message carrying an id can be in
+/// flight when the id is released: a message whose route was obtained more than this long before
+/// the release, or that the peer sends just as the release arrives, can still be lost.
+pub(crate) const EXPR_ID_MIN_AGE: Duration = Duration::from_secs(30);
+
+/// Most candidates examined by one call of [`Resource::clean`].
+const EXPR_ID_RECLAIM_BUDGET: usize = 8;
+
+/// Resources whose ids this node declared to its faces are the only remaining holders, waiting
+/// to be released once those ids have gone unused for [`ExprIdReclaim::min_age`].
+///
+/// Lives on the root resource of the tables, so that [`Resource::clean`] reaches it. Every
+/// access happens with the tables write lock held.
+pub(crate) struct ExprIdReclaim {
+    /// Candidates in the order they are due to be examined; each one is examined `min_age`
+    /// after it was queued. Only ever appended with a monotonic time, so it is ordered by time.
+    candidates: VecDeque<(Weak<Resource>, Instant)>,
+    pub(crate) min_age: Duration,
+    /// Shifts the clock forward, so that tests need not wait.
+    #[cfg(test)]
+    pub(crate) clock_offset: Duration,
+}
+
+impl ExprIdReclaim {
+    fn new() -> Self {
+        Self {
+            candidates: VecDeque::new(),
+            min_age: EXPR_ID_MIN_AGE,
+            #[cfg(test)]
+            clock_offset: Duration::ZERO,
+        }
+    }
+
+    pub(crate) fn now(&self) -> Instant {
+        #[cfg(test)]
+        {
+            Instant::now() + self.clock_offset
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn candidates(&self) -> usize {
+        self.candidates.len()
+    }
+}
+
+/// What [`Resource::examine_expr_id_candidate`] decided.
+enum CandidateVerdict {
+    /// No longer a candidate; `clean` queues it again when that changes.
+    Drop,
+    /// Look again `min_age` from now.
+    Requeue,
+    /// Release its ids now.
+    Release(Vec<(Arc<FaceState>, ExprId)>),
+}
+
 pub struct Resource {
     pub(crate) parent: Option<Arc<Resource>>,
     pub(crate) expr: String,
@@ -381,6 +448,14 @@ pub struct Resource {
     pub(crate) children: SingleOrBoxHashSet<Child>,
     pub(crate) ctx: Option<Box<ResourceContext>>,
     pub(crate) face_ctxs: IntHashMap<FaceId, Arc<FaceContext>>,
+    /// Set whenever one of the ids this node declared for this resource is selected for an
+    /// outgoing message or resolves an incoming one; cleared when the resource is queued for
+    /// release and each time it is examined.
+    pub(crate) expr_id_used: AtomicBool,
+    /// Whether this resource is in the [`ExprIdReclaim`] queue.
+    pub(crate) expr_id_candidate: bool,
+    /// The release queue; only on the root resource.
+    pub(crate) expr_id_reclaim: Option<Box<ExprIdReclaim>>,
 }
 
 impl PartialEq for Resource {
@@ -464,6 +539,47 @@ impl Resource {
             children: SingleOrBoxHashSet::new(),
             ctx: context.map(Box::new),
             face_ctxs: IntHashMap::new(),
+            expr_id_used: AtomicBool::new(false),
+            expr_id_candidate: false,
+            expr_id_reclaim: None,
+        }
+    }
+
+    /// Records that one of the ids this node declared for this resource is in use.
+    ///
+    /// Called with the tables lock held, read or write: an examination of the candidate, under
+    /// the write lock, therefore sees every use made before it.
+    #[inline]
+    pub(crate) fn mark_expr_id_used(&self) {
+        if !self.expr_id_used.load(Ordering::Relaxed) {
+            self.expr_id_used.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The root of the tree `res` belongs to.
+    fn root_of(mut res: &Arc<Resource>) -> &Arc<Resource> {
+        while let Some(parent) = &res.parent {
+            res = parent;
+        }
+        res
+    }
+
+    /// The current time and the minimum age of the tables `res` belongs to.
+    pub(crate) fn expr_id_clock(res: &Arc<Resource>) -> (Instant, Duration) {
+        match &Self::root_of(res).expr_id_reclaim {
+            Some(reclaim) => (reclaim.now(), reclaim.min_age),
+            None => (Instant::now(), EXPR_ID_MIN_AGE),
+        }
+    }
+
+    /// Clears the data and query routes cached for this resource itself, in every region.
+    fn disable_own_routes(&mut self) {
+        if let Some(ctx) = self.ctx.as_mut() {
+            ctx.disable_data_routes();
+            for hat in ctx.hats.values_mut() {
+                hat.disable_data_routes();
+                hat.disable_query_routes();
+            }
         }
     }
 
@@ -531,17 +647,43 @@ impl Resource {
             children: SingleOrBoxHashSet::new(),
             ctx: None,
             face_ctxs: IntHashMap::new(),
+            expr_id_used: AtomicBool::new(false),
+            expr_id_candidate: false,
+            expr_id_reclaim: Some(Box::new(ExprIdReclaim::new())),
         })
     }
 
+    /// Unregisters `res` and its ancestors once nothing holds them, then examines a bounded
+    /// number of the candidates for id release that are due. Requires the tables write lock.
     #[tracing::instrument(level = "trace")]
     pub fn clean(res: &mut Arc<Resource>) {
+        let mut root = Self::root_of(res).clone();
+        Self::clean_inner(res);
+        Self::reclaim_expr_ids(&mut root);
+    }
+
+    /// Like `Resource::clean`, without the examination of candidates. For callers that clean
+    /// many resources under one hold of the write lock (a face close, the removal of routers):
+    /// they run one turn at the end with `Resource::examine_expr_id_candidates`, so that no
+    /// hold of the lock releases more than `EXPR_ID_RECLAIM_BUDGET` candidates.
+    pub(crate) fn clean_without_examination(res: &mut Arc<Resource>) {
+        Self::clean_inner(res);
+    }
+
+    /// Runs one examination turn on the candidates of the tables `res` belongs to. Requires the
+    /// tables write lock.
+    pub(crate) fn examine_expr_id_candidates(res: &Arc<Resource>) {
+        let mut root = Self::root_of(res).clone();
+        Self::reclaim_expr_ids(&mut root);
+    }
+
+    fn clean_inner(res: &mut Arc<Resource>) {
         let mut resclone = res.clone();
         let mutres = get_mut_unchecked(&mut resclone);
         if let Some(ref mut parent) = mutres.parent {
             tracing::trace!(strong_count = Arc::strong_count(res));
             if res.children.is_empty() {
-                Resource::release_unused_local_expr_ids(res);
+                Resource::queue_expr_id_candidate(res);
             }
             if Arc::strong_count(res) <= 3 && res.children.is_empty() {
                 // consider only childless resource held by only one external object (+ 1 strong count for resclone, + 1 strong count for res.parent to a total of 3 )
@@ -562,7 +704,7 @@ impl Resource {
                 {
                     get_mut_unchecked(parent).children.remove(res.suffix());
                 }
-                Resource::clean(parent);
+                Resource::clean_inner(parent);
             }
         }
     }
@@ -582,36 +724,154 @@ impl Resource {
         }
     }
 
-    /// Releases the ids this node declared for `res` to its faces when those mappings are the
-    /// only remaining holders of `res` besides the caller, `clean`'s clone and the parent, and
-    /// sends `UndeclareKeyExpr` to each face so the remote releases them too.
-    fn release_unused_local_expr_ids(res: &mut Arc<Resource>) {
+    /// Whether `res` has a holder whose removal calls `clean` on it: a child, an id a peer
+    /// declared for it, or an entity declared on one of its faces.
+    fn has_declared_holder(res: &Resource) -> bool {
+        !res.children.is_empty()
+            || res.face_ctxs.values().any(|ctx| {
+                ctx.remote_expr_id.is_some()
+                    || ctx.subs.is_some()
+                    || ctx.qabl.is_some()
+                    || ctx.token
+            })
+    }
+
+    /// Queues `res` for id release when it has ids this node declared to its faces and no
+    /// declared holder.
+    ///
+    /// Other holders are not counted here: one that is only passing through (a routed query, a
+    /// key interest, the other mappings of a closing face) can be gone without a later `clean`,
+    /// so the examination counts them instead and looks again while they remain.
+    ///
+    /// The ids stay valid in both directions until the release; the routes cached for `res` are
+    /// cleared so that any further use selects an id again and marks it used.
+    fn queue_expr_id_candidate(res: &mut Arc<Resource>) {
+        if res.expr_id_candidate
+            || res
+                .face_ctxs
+                .values()
+                .all(|ctx| ctx.local_expr_id.is_none())
+            || Self::has_declared_holder(res)
+        {
+            return;
+        }
+        let mut root = Self::root_of(res).clone();
+        let Some(reclaim) = get_mut_unchecked(&mut root).expr_id_reclaim.as_mut() else {
+            return;
+        };
+        let now = reclaim.now();
+        reclaim.candidates.push_back((Arc::downgrade(res), now));
+        let mutres = get_mut_unchecked(res);
+        mutres.expr_id_candidate = true;
+        mutres.expr_id_used.store(false, Ordering::Relaxed);
+        mutres.disable_own_routes();
+    }
+
+    /// Examines at most [`EXPR_ID_RECLAIM_BUDGET`] candidates that have waited at least
+    /// `min_age`, releasing the ids of those that are still held only by them and went unused.
+    fn reclaim_expr_ids(root: &mut Arc<Resource>) {
+        for _ in 0..EXPR_ID_RECLAIM_BUDGET {
+            let Some(reclaim) = get_mut_unchecked(root).expr_id_reclaim.as_mut() else {
+                return;
+            };
+            let now = reclaim.now();
+            match reclaim.candidates.front() {
+                Some((_, since)) if now.saturating_duration_since(*since) >= reclaim.min_age => {}
+                _ => return,
+            }
+            let Some((candidate, _)) = reclaim.candidates.pop_front() else {
+                return;
+            };
+            let Some(mut res) = candidate.upgrade() else {
+                continue;
+            };
+            match Self::examine_expr_id_candidate(&mut res) {
+                CandidateVerdict::Drop => get_mut_unchecked(&mut res).expr_id_candidate = false,
+                CandidateVerdict::Requeue => {
+                    if let Some(reclaim) = get_mut_unchecked(root).expr_id_reclaim.as_mut() {
+                        let now = reclaim.now();
+                        reclaim.candidates.push_back((candidate, now));
+                    }
+                }
+                CandidateVerdict::Release(mapped) => {
+                    get_mut_unchecked(&mut res).expr_id_candidate = false;
+                    Self::release_local_expr_ids(&mut res, mapped);
+                    // `res` is now held only by this function and its parent: unregister it
+                    Self::clean_inner(&mut res);
+                }
+            }
+        }
+    }
+
+    /// Moves the clock of the tables `root` belongs to forward by `by`.
+    #[cfg(test)]
+    pub(crate) fn advance_expr_id_clock(root: &mut Arc<Resource>, by: Duration) {
+        if let Some(reclaim) = get_mut_unchecked(root).expr_id_reclaim.as_mut() {
+            reclaim.clock_offset += by;
+        }
+    }
+
+    /// Runs one examination turn, as the next `clean` would.
+    #[cfg(test)]
+    pub(crate) fn reclaim_expr_ids_turn(root: &mut Arc<Resource>) {
+        Self::reclaim_expr_ids(root);
+    }
+
+    fn examine_expr_id_candidate(res: &mut Arc<Resource>) -> CandidateVerdict {
         let mapped: Vec<(Arc<FaceState>, ExprId)> = res
             .face_ctxs
             .values()
             .filter_map(|ctx| ctx.local_expr_id.map(|id| (ctx.face.clone(), id)))
             .collect();
-        if mapped.is_empty() || Arc::strong_count(res) > 3 + mapped.len() {
-            return;
+        // removing a declared holder calls `clean`, which queues `res` again
+        if mapped.is_empty() || Self::has_declared_holder(res) {
+            return CandidateVerdict::Drop;
         }
+        if res.expr_id_used.load(Ordering::Relaxed) {
+            let mutres = get_mut_unchecked(res);
+            mutres.expr_id_used.store(false, Ordering::Relaxed);
+            mutres.disable_own_routes();
+            return CandidateVerdict::Requeue;
+        }
+        // held by this function, the parent and the mappings; anything more is a holder whose
+        // removal may not call `clean` (a routed query, an interest, a mapping of a closing
+        // face): look again
+        if Arc::strong_count(res) > 2 + mapped.len() {
+            return CandidateVerdict::Requeue;
+        }
+        CandidateVerdict::Release(mapped)
+    }
+
+    /// Removes the given mappings of `res` and sends `UndeclareKeyExpr` for each, so the peers
+    /// release them too. An id whose release could not be sent is never handed out again.
+    fn release_local_expr_ids(res: &mut Arc<Resource>, mapped: Vec<(Arc<FaceState>, ExprId)>) {
         for (mut face, id) in mapped {
             if let Some(ctx) = get_mut_unchecked(res).face_ctxs.get_mut(&face.id) {
                 get_mut_unchecked(ctx).local_expr_id = None;
             }
+            // a closing face has already taken its mappings: nothing to send to it
             if get_mut_unchecked(&mut face)
-                .release_local_expr_id(id)
-                .is_some()
+                .local_mappings
+                .remove(&id)
+                .is_none()
             {
-                face.primitives.send_declare(RoutingContext::with_expr(
-                    &mut Declare {
-                        interest_id: None,
-                        ext_qos: declare::ext::QoSType::DECLARE,
-                        ext_tstamp: None,
-                        ext_nodeid: declare::ext::NodeIdType::DEFAULT,
-                        body: DeclareBody::UndeclareKeyExpr(UndeclareKeyExpr { id }),
-                    },
-                    res.expr().to_string(),
-                ));
+                continue;
+            }
+            let sent = face.primitives.send_declare(RoutingContext::with_expr(
+                &mut Declare {
+                    interest_id: None,
+                    ext_qos: declare::ext::QoSType::DECLARE,
+                    ext_tstamp: None,
+                    ext_nodeid: declare::ext::NodeIdType::DEFAULT,
+                    body: DeclareBody::UndeclareKeyExpr(UndeclareKeyExpr { id }),
+                },
+                res.expr().to_string(),
+            ));
+            if sent {
+                let (now, _) = Self::expr_id_clock(res);
+                get_mut_unchecked(&mut face).local_expr_ids.release(id, now);
+            } else {
+                tracing::debug!("{} UndeclareKeyExpr({}) not sent: id retired", face, id);
             }
         }
     }
@@ -732,6 +992,7 @@ impl Resource {
                         };
                     }
                     if let Some(expr_id) = ctx.local_expr_id {
+                        nonwild_prefix.mark_expr_id_used();
                         return WireExpr {
                             scope: expr_id,
                             suffix: wildsuffix.into(),
@@ -746,9 +1007,12 @@ impl Resource {
                             .unwrap_or(true)
                     })
                 {
-                    let Some(expr_id) = get_mut_unchecked(face).next_local_expr_id() else {
+                    let (now, min_age) = Self::expr_id_clock(res);
+                    let Some(expr_id) = get_mut_unchecked(face).next_local_expr_id(now, min_age)
+                    else {
                         return res.expr().to_string().into();
                     };
+                    nonwild_prefix.mark_expr_id_used();
                     let ctx = get_mut_unchecked(&mut nonwild_prefix)
                         .face_ctxs
                         .entry(face.id)
@@ -803,7 +1067,10 @@ impl Resource {
             let ctx = prefix.face_ctxs.get(&sid)?;
             let (scope, mapping) = match (ctx.remote_expr_id, ctx.local_expr_id) {
                 (Some(expr_id), _) => (expr_id, Mapping::Receiver),
-                (_, Some(expr_id)) => (expr_id, Mapping::Sender),
+                (_, Some(expr_id)) => {
+                    prefix.mark_expr_id_used();
+                    (expr_id, Mapping::Sender)
+                }
                 _ => return None,
             };
             Some(WireExpr {
