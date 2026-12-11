@@ -826,9 +826,10 @@ impl Primitives for Face {
         finalize_pending_queries(&self.tables, &mut state);
         let mut declares = vec![];
         let ctrl_lock = zlock!(self.tables.ctrl_lock);
-        finalize_pending_interests(&self.tables, &mut state, &mut |p, m| {
-            declares.push((p.clone(), m))
-        });
+        let held_by_pending_interests =
+            finalize_pending_interests(&self.tables, &mut state, &mut |p, m| {
+                declares.push((p.clone(), m))
+            });
         let mut wtables = zwrite!(self.tables.tables);
         let tables = &mut *wtables;
 
@@ -921,11 +922,21 @@ impl Primitives for Face {
             }
         }
 
-        for res in get_mut_unchecked(ctx.src_face).remote_mappings.values_mut() {
+        // One reference per resource, so that the other ids the closing face declared for the
+        // same resource do not keep it from being unlinked. All of them are kept until every one
+        // has been cleaned, as before.
+        let mut remote_resources = HashMap::new();
+        for res in ctx.src_face.remote_mappings.values() {
+            remote_resources
+                .entry(Arc::as_ptr(res))
+                .or_insert_with(|| res.clone());
+        }
+        get_mut_unchecked(ctx.src_face).remote_mappings.clear();
+        for res in remote_resources.values_mut() {
             get_mut_unchecked(res).face_ctxs.remove(&src_fid);
             Resource::clean_without_examination(res);
         }
-        get_mut_unchecked(ctx.src_face).remote_mappings.clear();
+        drop(remote_resources);
 
         for res in local_mappings.values_mut() {
             get_mut_unchecked(res).face_ctxs.remove(&src_fid);
@@ -939,6 +950,18 @@ impl Primitives for Face {
             }
         }
         get_mut_unchecked(ctx.src_face).local_interests.clear();
+
+        // The keys held by the current interests pending on the closing face, once per resource.
+        // Each is dropped right after its clean: these interests have ended, so nothing of them
+        // must keep a key, or its parent, from being unlinked by the next clean.
+        let mut held_resources = HashMap::new();
+        for res in held_by_pending_interests {
+            held_resources.entry(Arc::as_ptr(&res)).or_insert(res);
+        }
+        for mut res in held_resources.into_values() {
+            get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
+            Resource::clean_without_examination(&mut res);
+        }
 
         hats[region].close_face(ctx);
 

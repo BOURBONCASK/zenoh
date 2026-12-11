@@ -52,6 +52,11 @@ pub(crate) struct PendingCurrentInterest {
     pub(crate) interest: Arc<CurrentInterest>,
     pub(crate) cancellation_token: CancellationToken,
     pub(crate) rejection_token: CancellationToken,
+    /// The resource the interest was forwarded with. Holding it keeps the id it was forwarded
+    /// with from being released while a reply may still address it. The leg ends with the
+    /// reply-side final, the timeout, the rejection or the close of the face; whoever ends it
+    /// cleans the resource, so that it becomes a candidate again.
+    pub(crate) res: Option<Arc<Resource>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -77,14 +82,19 @@ impl RemoteInterest {
     }
 }
 
+/// Ends the pending current interests of a closing face. Returns the resources they held, for
+/// the close to clean.
 pub(crate) fn finalize_pending_interests(
     _tables_ref: &TablesLock,
     face: &mut Arc<FaceState>,
     send_declare: &mut SendDeclare,
-) {
-    for (_, interest) in get_mut_unchecked(face).pending_current_interests.drain() {
+) -> Vec<Arc<Resource>> {
+    let mut held = vec![];
+    for (_, mut interest) in get_mut_unchecked(face).pending_current_interests.drain() {
+        held.extend(interest.res.take());
         finalize_pending_interest(interest, send_declare);
     }
+    held
 }
 
 pub(crate) fn finalize_pending_interest(
@@ -157,10 +167,14 @@ impl CurrentInterestCleanup {
     async fn execute(&mut self, print_warning: bool) {
         if let Some(mut face) = self.face.upgrade() {
             let ctrl_lock = zlock!(self.tables.ctrl_lock);
-            if let Some(interest) = get_mut_unchecked(&mut face)
+            if let Some(mut interest) = get_mut_unchecked(&mut face)
                 .pending_current_interests
                 .remove(&self.id)
             {
+                if let Some(mut res) = interest.res.take() {
+                    let _wtables = zwrite!(self.tables.tables);
+                    Resource::clean_without_examination(&mut res);
+                }
                 drop(ctrl_lock);
                 if print_warning {
                     tracing::warn!(
@@ -324,11 +338,22 @@ impl Face {
                 }
             }
 
+            let resolved = matches!(
+                route_interest_res,
+                RouteInterestResult::ResolvedCurrentInterest
+            );
+
             if msg.mode.is_future() {
                 hats[region].register_interest(ctx.reborrow(), msg, res);
+            } else if resolved {
+                // Answered here, with no pending interest to hold the key: queue it, or unlink it
+                // if nothing else holds it.
+                if let Some(mut res) = res {
+                    Resource::clean_without_examination(&mut res);
+                }
             }
 
-            if let RouteInterestResult::ResolvedCurrentInterest = route_interest_res {
+            if resolved {
                 hats[region].send_declare_final(ctx.reborrow(), msg.id, &src);
             }
         });
@@ -370,6 +395,12 @@ impl Face {
         };
 
         hats[Region::North].route_interest_final(ctx, msg, &remote_interest);
+
+        // The interest no longer holds its key: queue an id that forwarding it allocated. A
+        // current leg still pending holds the key until it ends.
+        if let Some(mut res) = remote_interest.res {
+            Resource::clean_without_examination(&mut res);
+        }
     }
 
     #[tracing::instrument(level = "debug", skip(self, wtables, _node_id, send_declare), ret)]
@@ -402,6 +433,12 @@ impl Face {
         // or queryables or borth.
         hats[region].disable_all_routes(ctx.tables);
 
+        let held = ctx
+            .src_face
+            .pending_current_interests
+            .get(&interest_id)
+            .and_then(|interest| interest.res.clone());
+
         match hats[region].route_declare_final(ctx.reborrow(), interest_id) {
             RouteCurrentDeclareResult::Noop | RouteCurrentDeclareResult::NoBreadcrumb => {} // ¯\_(ツ)_/¯
             RouteCurrentDeclareResult::Breadcrumb { interest } => {
@@ -412,6 +449,17 @@ impl Face {
                     interest.src_interest_id,
                     &interest.src,
                 );
+            }
+        }
+
+        // The current leg this final answers has ended: its key is held no more.
+        if let Some(mut res) = held {
+            if !self
+                .state
+                .pending_current_interests
+                .contains_key(&interest_id)
+            {
+                Resource::clean_without_examination(&mut res);
             }
         }
     }
