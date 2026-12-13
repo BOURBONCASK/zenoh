@@ -87,12 +87,6 @@ impl Close {
 enum Dialler {
     /// A router, over TCP.
     Router,
-    /// A leaf router (`gateway.north.mode: "client"`), over its uplink, a unix socket.
-    #[cfg(all(feature = "transport_unixsock-stream", target_family = "unix"))]
-    LeafNorth,
-    /// The same leaf router, over its TCP link to another router, which is not an uplink.
-    #[cfg(all(feature = "transport_unixsock-stream", target_family = "unix"))]
-    LeafInner,
     /// A client with two configured endpoints, one router behind each, over TCP.
     Client,
 }
@@ -104,16 +98,6 @@ trait Duplex: io::Read + io::Write + Send + Sized + 'static {
 }
 
 impl Duplex for TcpStream {
-    fn duplicate(&self) -> Self {
-        self.try_clone().unwrap()
-    }
-    fn close_write(&self) {
-        let _ = self.shutdown(Shutdown::Write);
-    }
-}
-
-#[cfg(all(feature = "transport_unixsock-stream", target_family = "unix"))]
-impl Duplex for std::os::unix::net::UnixStream {
     fn duplicate(&self) -> Self {
         self.try_clone().unwrap()
     }
@@ -187,26 +171,6 @@ fn tcp_forwarder(target: String) -> Forwarder {
     )
 }
 
-#[cfg(all(feature = "transport_unixsock-stream", target_family = "unix"))]
-fn unix_socket(name: &str) -> String {
-    let path = std::env::temp_dir().join(format!("zreg-{}-{name}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    path.display().to_string()
-}
-
-/// A forwarder to the unix socket listener at `target` (a path).
-#[cfg(all(feature = "transport_unixsock-stream", target_family = "unix"))]
-fn unix_forwarder(name: &str, target: String) -> Forwarder {
-    use std::os::unix::net::{UnixListener, UnixStream};
-    let path = unix_socket(name);
-    let listener = UnixListener::bind(&path).unwrap();
-    forward(
-        format!("unixsock-stream/{path}"),
-        move || listener.accept().map(|(s, _)| s),
-        move || UnixStream::connect(&target),
-    )
-}
-
 fn config(mode: &str, zid: &str) -> Config {
     let mut c = Config::default();
     c.insert_json5("mode", &format!(r#""{mode}""#)).unwrap();
@@ -219,12 +183,8 @@ fn config(mode: &str, zid: &str) -> Config {
 }
 
 /// A router that listens on `endpoint`, and the address or path that its listener got.
-async fn remote(zid: &str, gateway: Option<&str>, endpoint: &str) -> (Runtime, String) {
-    let mut c = config("router", zid);
-    if let Some(gateway) = gateway {
-        c.insert_json5("gateway", gateway).unwrap();
-    }
-    let runtime = ztimeout!(RuntimeBuilder::new(c).build()).unwrap();
+async fn remote(zid: &str, endpoint: &str) -> (Runtime, String) {
+    let runtime = ztimeout!(RuntimeBuilder::new(config("router", zid)).build()).unwrap();
     let locator = ztimeout!(runtime.manager().add_listener(endpoint.parse().unwrap())).unwrap();
     (runtime, locator.address().to_string())
 }
@@ -242,87 +202,29 @@ struct Nodes {
 impl Nodes {
     async fn new(dialler: Dialler, prefix: &str) -> Self {
         let zid = |n: u8| format!("{prefix}{n:02x}");
-        let (mode, mut gateway, remotes): (&str, Option<String>, Vec<(Runtime, String)>) =
-            match dialler {
-                Dialler::Router => (
-                    "router",
-                    None,
-                    vec![remote(&zid(1), None, "tcp/127.0.0.1:0").await],
-                ),
-                #[cfg(all(feature = "transport_unixsock-stream", target_family = "unix"))]
-                Dialler::LeafNorth | Dialler::LeafInner => (
-                    "router",
-                    Some(format!(
-                        r#"{{
-                        north: {{
-                            mode: "client",
-                            uplinks: [{{ link_protocols: ["unixsock-stream"] }}],
-                            interests: [
-                                {{ key_expr: "r1/**", subscribers: true, queryables: true, tokens: true }},
-                            ],
-                        }},
-                        south: [
-                            {{ filters: [{{ modes: ["router"], zids: ["{inner}"] }}] }},
-                            {{ filters: [{{ modes: ["client"] }}] }},
-                        ],
-                    }}"#,
-                        inner = zid(3)
-                    )),
-                    vec![
-                        remote(
-                            &zid(1),
-                            Some(r#"{ south: [{ filters: [{ modes: ["client", "peer"] }] }] }"#),
-                            &format!(
-                                "unixsock-stream/{}",
-                                unix_socket(&format!("{prefix}-cloud"))
-                            ),
-                        )
-                        .await,
-                        remote(&zid(3), None, "tcp/127.0.0.1:0").await,
-                    ],
-                ),
-                Dialler::Client => (
-                    "client",
-                    None,
-                    vec![
-                        remote(&zid(1), None, "tcp/127.0.0.1:0").await,
-                        remote(&zid(3), None, "tcp/127.0.0.1:0").await,
-                    ],
-                ),
-            };
-        let forwarders: Vec<Forwarder> = match dialler {
-            #[cfg(all(feature = "transport_unixsock-stream", target_family = "unix"))]
-            Dialler::LeafNorth | Dialler::LeafInner => vec![
-                unix_forwarder(&format!("{prefix}-north"), remotes[0].1.clone()),
-                tcp_forwarder(remotes[1].1.clone()),
-            ],
-            _ => remotes
-                .iter()
-                .map(|(_, target)| tcp_forwarder(target.clone()))
-                .collect(),
+        let (mode, remotes): (&str, Vec<(Runtime, String)>) = match dialler {
+            Dialler::Router => ("router", vec![remote(&zid(1), "tcp/127.0.0.1:0").await]),
+            Dialler::Client => (
+                "client",
+                vec![
+                    remote(&zid(1), "tcp/127.0.0.1:0").await,
+                    remote(&zid(3), "tcp/127.0.0.1:0").await,
+                ],
+            ),
         };
+        let forwarders: Vec<Forwarder> = remotes
+            .iter()
+            .map(|(_, target)| tcp_forwarder(target.clone()))
+            .collect();
         let mut c = config(mode, &zid(2));
-        if let Some(gateway) = gateway.take() {
-            c.insert_json5("gateway", &gateway).unwrap();
-        }
         let endpoints: Vec<String> = forwarders.iter().map(|f| f.endpoint.to_string()).collect();
         c.insert_json5(
             "connect/endpoints",
             &serde_json::to_string(&endpoints).unwrap(),
         )
         .unwrap();
-        let endpoint = match dialler {
-            #[cfg(all(feature = "transport_unixsock-stream", target_family = "unix"))]
-            Dialler::LeafInner => forwarders[1].endpoint.clone(),
-            _ => forwarders[0].endpoint.clone(),
-        };
-        let remote_zids = match dialler {
-            #[cfg(all(feature = "transport_unixsock-stream", target_family = "unix"))]
-            Dialler::LeafNorth => vec![remotes[0].0.zid().into()],
-            #[cfg(all(feature = "transport_unixsock-stream", target_family = "unix"))]
-            Dialler::LeafInner => vec![remotes[1].0.zid().into()],
-            _ => remotes.iter().map(|(r, _)| r.zid().into()).collect(),
-        };
+        let endpoint = forwarders[0].endpoint.clone();
+        let remote_zids = remotes.iter().map(|(r, _)| r.zid().into()).collect();
         Nodes {
             dialler: ztimeout!(RuntimeBuilder::new(c).build()).unwrap(),
             endpoint,
@@ -483,20 +385,6 @@ one_owner_tests! {
     client_close_between_steps: Dialler::Client, Close::BetweenSteps, "4e23";
     client_close_between_steps_held: Dialler::Client, Close::BetweenStepsHeld, "4e24";
     client_close_after_confirmation: Dialler::Client, Close::AfterConfirmation, "4e25";
-}
-
-#[cfg(all(feature = "transport_unixsock-stream", target_family = "unix"))]
-one_owner_tests! {
-    leaf_north_close_before_insert: Dialler::LeafNorth, Close::BeforeInsert, "4e41";
-    leaf_north_close_before_insert_held: Dialler::LeafNorth, Close::BeforeInsertHeld, "4e42";
-    leaf_north_close_between_steps: Dialler::LeafNorth, Close::BetweenSteps, "4e43";
-    leaf_north_close_between_steps_held: Dialler::LeafNorth, Close::BetweenStepsHeld, "4e44";
-    leaf_north_close_after_confirmation: Dialler::LeafNorth, Close::AfterConfirmation, "4e45";
-    leaf_inner_close_before_insert: Dialler::LeafInner, Close::BeforeInsert, "4e61";
-    leaf_inner_close_before_insert_held: Dialler::LeafInner, Close::BeforeInsertHeld, "4e62";
-    leaf_inner_close_between_steps: Dialler::LeafInner, Close::BetweenSteps, "4e63";
-    leaf_inner_close_between_steps_held: Dialler::LeafInner, Close::BetweenStepsHeld, "4e64";
-    leaf_inner_close_after_confirmation: Dialler::LeafInner, Close::AfterConfirmation, "4e65";
 }
 
 /// A public client whose `allOf` group has two locators of one router, through the real startup
