@@ -248,10 +248,17 @@ impl Nodes {
         live
     }
 
-    /// Exactly one reconnection: one transport comes back, over one link, and exactly one
-    /// connection was made since `before` (the count of connections taken before the close),
-    /// then none during a quiet interval: no connector made a second attempt, before or after
-    /// the reconnection, and none keeps dialling. Returns that transport.
+    /// Exactly one reconnection: one transport comes back, over one link, after at least one
+    /// connection since `before` (the count of connections taken before the close), and no
+    /// connection is made during a quiet interval after it: no connector keeps dialling.
+    /// Returns that transport.
+    ///
+    /// The number of connections up to the reconnection is not checked: the remote may still
+    /// hold the transport that was just closed when the first attempt reaches it, and then it
+    /// rejects that attempt (`init_existing_transport_unicast`), so the owner tries again by
+    /// its retry policy. A second owner cannot hide behind that: its attempts are rejected
+    /// once the reconnection holds the transport, it keeps dialling, and the quiet interval,
+    /// longer than the retry period, sees it.
     async fn one_reconnection(&self, what: &str, before: usize) -> TransportUnicast {
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         loop {
@@ -266,11 +273,16 @@ impl Nodes {
             );
             tokio::time::sleep(SLEEP).await;
         }
+        let made = self.connections();
+        assert!(
+            made > before,
+            "{what}: no connection since before the close"
+        );
         tokio::time::sleep(QUIET).await;
         assert_eq!(
-            self.connections() - before,
-            1,
-            "{what}: connections made since before the close"
+            self.connections() - made,
+            0,
+            "{what}: connections made after the reconnection"
         );
         let live = self.transports().await;
         assert_eq!(live.len(), 1, "{what}: {} transports", live.len());
