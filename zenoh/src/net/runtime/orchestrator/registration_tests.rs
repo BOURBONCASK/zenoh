@@ -35,7 +35,7 @@ use std::{
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -122,18 +122,59 @@ impl Duplex for std::os::unix::net::UnixStream {
     }
 }
 
-fn splice<S: Duplex>(client: S, server: S) {
+/// Copies a connection in both directions; it is open until both copies end.
+fn splice<S: Duplex>(client: S, server: S, open: Arc<Open>) {
     let (client_out, server_out) = (client.duplicate(), server.duplicate());
+    let open_out = open.clone();
     std::thread::spawn(move || {
         let (mut from, mut to) = (client, server_out);
         let _ = io::copy(&mut from, &mut to);
         to.close_write();
+        drop(open_out);
     });
     std::thread::spawn(move || {
         let (mut from, mut to) = (server, client_out);
         let _ = io::copy(&mut from, &mut to);
         to.close_write();
+        drop(open);
     });
+}
+
+/// The connections of a forwarder that are open, and the pairs of them that were open at the
+/// same time, by index (the count of connections when each was made).
+#[derive(Default)]
+struct Openings {
+    open: Mutex<Vec<usize>>,
+    overlaps: Mutex<Vec<(usize, usize)>>,
+}
+
+/// A connection of a forwarder, open until dropped.
+struct Open {
+    openings: Arc<Openings>,
+    index: usize,
+}
+
+impl Open {
+    fn new(openings: &Arc<Openings>, index: usize) -> Arc<Self> {
+        let mut open = openings.open.lock().unwrap();
+        openings
+            .overlaps
+            .lock()
+            .unwrap()
+            .extend(open.iter().map(|earlier| (*earlier, index)));
+        open.push(index);
+        Arc::new(Open {
+            openings: openings.clone(),
+            index,
+        })
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        let index = self.index;
+        self.openings.open.lock().unwrap().retain(|i| *i != index);
+    }
 }
 
 /// Forwards the connections made to its endpoint to a listener, and counts them. While it is
@@ -141,6 +182,7 @@ fn splice<S: Duplex>(client: S, server: S) {
 struct Forwarder {
     endpoint: EndPoint,
     connections: Arc<AtomicUsize>,
+    openings: Arc<Openings>,
     #[cfg_attr(not(feature = "transport_multilink"), allow(dead_code))]
     held: Arc<AtomicBool>,
 }
@@ -148,6 +190,17 @@ struct Forwarder {
 impl Forwarder {
     fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
+    }
+
+    /// The pairs of connections made since `mark` (a count of connections) that were open at the
+    /// same time.
+    fn overlaps_since(&self, mark: usize) -> Vec<(usize, usize)> {
+        let overlaps = self.openings.overlaps.lock().unwrap();
+        overlaps
+            .iter()
+            .filter(|(a, _)| *a >= mark)
+            .copied()
+            .collect()
     }
 }
 
@@ -157,21 +210,23 @@ fn forward<S: Duplex>(
     connect: impl Fn() -> io::Result<S> + Send + 'static,
 ) -> Forwarder {
     let connections = Arc::new(AtomicUsize::new(0));
+    let openings = Arc::new(Openings::default());
     let held = Arc::new(AtomicBool::new(false));
-    let (counted, holding) = (connections.clone(), held.clone());
+    let (counted, opened, holding) = (connections.clone(), openings.clone(), held.clone());
     std::thread::spawn(move || loop {
         let Ok(client) = accept() else { return };
-        counted.fetch_add(1, Ordering::SeqCst);
+        let open = Open::new(&opened, counted.fetch_add(1, Ordering::SeqCst));
         if holding.load(Ordering::SeqCst) {
             continue;
         }
         if let Ok(server) = connect() {
-            splice(client, server);
+            splice(client, server, open);
         }
     });
     Forwarder {
         endpoint: endpoint.parse().unwrap(),
         connections,
+        openings,
         held,
     }
 }
@@ -336,6 +391,11 @@ impl Nodes {
         self.forwarders.iter().map(Forwarder::connections).sum()
     }
 
+    /// The count of connections of each forwarder.
+    fn marks(&self) -> Vec<usize> {
+        self.forwarders.iter().map(Forwarder::connections).collect()
+    }
+
     async fn transports(&self) -> Vec<TransportUnicast> {
         let mut live = vec![];
         for t in self.dialler.manager().get_transports_unicast().await {
@@ -346,30 +406,50 @@ impl Nodes {
         live
     }
 
-    /// Exactly one reconnection: one transport comes back, over one link, and exactly one
-    /// connection was made since `before` (the count of connections taken before the close),
-    /// then none during a quiet interval: no connector made a second attempt, before or after
-    /// the reconnection, and none keeps dialling. Returns that transport.
-    async fn one_reconnection(&self, what: &str, before: usize) -> TransportUnicast {
+    /// Exactly one reconnection: one transport comes back and stays, over one link, after at
+    /// least one connection since `marks` (the counts of connections taken before the close);
+    /// no connection is made during a quiet interval after it, so no connector keeps dialling;
+    /// and no two of those connections were open at the same time on a forwarder. Returns that
+    /// transport.
+    ///
+    /// The number of connections up to the reconnection is not checked. The single owner of the
+    /// reconnection may have to try more than once: the remote may still hold the transport that
+    /// was just closed and reject the first attempt (`init_existing_transport_unicast`), and a
+    /// leaf router may refuse a new uplink while the old one is being cleaned up. Each time the
+    /// owner tries again by its retry policy, once the failed connection is closed. A second
+    /// owner dials at the same time as the first, so two connections are open at once; if it
+    /// keeps dialling, no quiet interval comes before the deadline. (A second owner of a leaf
+    /// uplink does not keep dialling: it waits for the north region to be vacant again.)
+    async fn one_reconnection(&self, what: &str, marks: Vec<usize>) -> TransportUnicast {
+        let before: usize = marks.iter().sum();
         let deadline = tokio::time::Instant::now() + TIMEOUT;
+        let (mut seen, mut since) = (self.connections(), tokio::time::Instant::now());
         loop {
             let live = self.transports().await;
             assert!(live.len() <= 1, "{what}: {} transports", live.len());
-            if live.len() == 1 {
+            let connections = self.connections();
+            if connections != seen {
+                (seen, since) = (connections, tokio::time::Instant::now());
+            }
+            if live.len() == 1 && seen > before && since.elapsed() >= QUIET {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "{what}: no reconnection, the dialler lost its connector"
+                "{what}: no reconnection that stays quiet ({} transports, {} connections since \
+                 the close): the dialler lost its connector, or a connector keeps dialling",
+                live.len(),
+                seen - before
             );
             tokio::time::sleep(SLEEP).await;
         }
-        tokio::time::sleep(QUIET).await;
-        assert_eq!(
-            self.connections() - before,
-            1,
-            "{what}: connections made since before the close"
-        );
+        for (forwarder, mark) in self.forwarders.iter().zip(marks) {
+            assert_eq!(
+                forwarder.overlaps_since(mark),
+                vec![],
+                "{what}: connections open at the same time, by index"
+            );
+        }
         let live = self.transports().await;
         assert_eq!(live.len(), 1, "{what}: {} transports", live.len());
         assert_eq!(live[0].get_links().unwrap().len(), 1, "{what}: links");
@@ -388,7 +468,7 @@ async fn one_owner(dialler: Dialler, close: Close, prefix: &str) {
         .manager()
         .open_transport_unicast(nodes.endpoint.clone()))
     .unwrap();
-    let before = nodes.connections();
+    let marks = nodes.marks();
     let cb = transport.get_callback().unwrap().unwrap();
     let session = Runtime::session_of(&cb).unwrap();
     let insert = || Runtime::insert_dialled_endpoint(session, &nodes.endpoint);
@@ -453,13 +533,13 @@ async fn one_owner(dialler: Dialler, close: Close, prefix: &str) {
         let (runtime, endpoint) = (runtime.clone(), nodes.endpoint.clone());
         tokio::spawn(async move { runtime.peer_connector_retry(endpoint).await });
     }
-    let transport = nodes.one_reconnection(&what, before).await;
+    let transport = nodes.one_reconnection(&what, marks).await;
 
     // the endpoint is registered in the new session: it dials again at the next close
-    let before = nodes.connections();
+    let marks = nodes.marks();
     ztimeout!(transport.close()).unwrap();
     nodes
-        .one_reconnection(&format!("{what}, next close"), before)
+        .one_reconnection(&format!("{what}, next close"), marks)
         .await;
 }
 
