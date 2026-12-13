@@ -239,6 +239,21 @@ pub struct FaceState {
     pub(crate) is_local: bool,
     /// Whether the face was closed, see [`FaceState::is_closed`].
     closed: AtomicBool,
+    /// Whether no expression id is declared or used on this face, in either direction: it is the
+    /// uplink of this node (this node is south of it) and its link carries each priority on its
+    /// own stream (QUIC multistream). There a `DeclareKeyExpr`, sent at Control priority, can be
+    /// read after a message that uses its id; and an id that one side releases or reuses can
+    /// cross a message that the other side sent with it. With full keys neither can happen: this
+    /// node allocates and uses no id toward the face, and asks the remote for no key expressions
+    /// in its interests (the remote, for which the face is south, then allocates none).
+    ///
+    /// Supported: an uplink made of one reliable QUIC link, whose stream mode (per-priority
+    /// streams or one stream) is negotiated when the link is opened. The flag is computed once,
+    /// when the face is created over that first link, and does not change: a change of stream
+    /// mode takes a new transport, hence a new face. Not covered: a link added to a live
+    /// transport (with `transport.unicast.max_links` > 1), and the QUIC mixed-reliability
+    /// datagram path, which are separate ordering domains.
+    pub(crate) no_key_ids: bool,
     #[cfg(feature = "stats")]
     pub(crate) stats: Option<zenoh_stats::TransportStats>,
 }
@@ -275,6 +290,7 @@ impl FaceStateBuilder {
             task_controller: TaskController::default(),
             is_local: false,
             closed: AtomicBool::new(false),
+            no_key_ids: false,
             #[cfg(feature = "stats")]
             stats: None,
         })
@@ -295,6 +311,14 @@ impl FaceStateBuilder {
 
     pub(crate) fn multicast_group(mut self, mcast_group: TransportMulticast) -> Self {
         self.0.mcast_group = Some(mcast_group);
+        self
+    }
+
+    /// See [`FaceState::no_key_ids`]: `priority_streams` tells whether the link of the face
+    /// carries each priority on its own stream.
+    pub(crate) fn priority_streams(mut self, priority_streams: bool) -> Self {
+        self.0.no_key_ids =
+            priority_streams && self.0.region.bound().is_north() && self.0.remote_bound.is_south();
         self
     }
 

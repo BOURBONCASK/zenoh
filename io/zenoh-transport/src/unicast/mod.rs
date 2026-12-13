@@ -142,6 +142,14 @@ impl TransportUnicast {
         Ok(transport.get_links())
     }
 
+    /// Whether a link of this transport carries each priority on its own stream (e.g. QUIC
+    /// multistream): messages of different priorities can then be read out of order.
+    #[inline(always)]
+    pub fn has_priority_streams(&self) -> ZResult<bool> {
+        let transport = self.get_inner()?;
+        Ok(transport.has_priority_streams())
+    }
+
     pub fn get_auth_ids(&self) -> ZResult<TransportAuthId> {
         let transport = self.get_inner()?;
         Ok(transport.get_auth_ids())

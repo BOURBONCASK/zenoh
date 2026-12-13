@@ -1015,7 +1015,8 @@ impl Resource {
 
     #[inline]
     pub fn decl_key(res: &Arc<Resource>, face: &mut Arc<FaceState>) -> WireExpr<'static> {
-        if face.is_local {
+        // no ids toward that face, in either direction (see `FaceState::no_key_ids`)
+        if face.is_local || face.no_key_ids {
             return res.expr().to_string().into();
         }
 
@@ -1107,6 +1108,10 @@ impl Resource {
             sid: usize,
         ) -> Option<WireExpr<'a>> {
             let ctx = prefix.face_ctxs.get(&sid)?;
+            // not even an id the face declared (see `FaceState::no_key_ids`)
+            if ctx.face.no_key_ids {
+                return None;
+            }
             let (scope, mapping) = match (ctx.remote_expr_id, ctx.local_expr_id) {
                 (Some(expr_id), _) => (expr_id, Mapping::Receiver),
                 (_, Some(expr_id)) => {
