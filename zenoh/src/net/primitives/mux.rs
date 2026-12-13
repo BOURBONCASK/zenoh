@@ -21,8 +21,9 @@ use arc_swap::ArcSwapOption;
 use zenoh_protocol::{
     core::Reliability,
     network::{
-        interest::Interest, Declare, NetworkBodyMut, NetworkMessageExt as _, NetworkMessageMut,
-        Push, Request, Response, ResponseFinal,
+        interest::{Interest, InterestMode, InterestOptions},
+        Declare, NetworkBodyMut, NetworkMessageExt as _, NetworkMessageMut, Push, Request,
+        Response, ResponseFinal,
     },
 };
 use zenoh_transport::{multicast::TransportMulticast, unicast::TransportUnicast};
@@ -140,6 +141,19 @@ impl InterceptorContext for MuxContext<'_> {
 impl EPrimitives for Mux {
     fn send_interest(&self, ctx: RoutingContext<&mut Interest>) -> bool {
         let interest_id = ctx.msg.id;
+
+        // a face that carries no expression ids asks the remote for none, whatever hat sends the
+        // interest (see `FaceState::no_key_ids`); a Final carries no options on the wire
+        if ctx.msg.mode != InterestMode::Final
+            && ctx.msg.options.keyexprs()
+            && self
+                .face
+                .get()
+                .and_then(|f| f.upgrade())
+                .is_some_and(|f| f.state.no_key_ids)
+        {
+            ctx.msg.options -= InterestOptions::KEYEXPRS;
+        }
 
         let mut msg = NetworkMessageMut {
             body: NetworkBodyMut::Interest(ctx.msg),

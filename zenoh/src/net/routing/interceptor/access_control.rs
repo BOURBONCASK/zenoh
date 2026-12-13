@@ -74,8 +74,86 @@ struct AclContext {
 
 struct EgressAclEnforcer {
     context: Arc<AclContext>,
+    unresolved: UnresolvedKeyLog,
     #[cfg(feature = "stats")]
     stats: zenoh_stats::DropStats,
+}
+
+/// The log of the messages an ACL enforcer drops because their key expression cannot be resolved
+/// (a resolution failure, before any policy decision; denials of resolved keys are unchanged).
+/// Without it the drop is silent: a dropped Request is only seen as a final reply without any
+/// reply.
+///
+/// One line at most per [`UnresolvedKeyLog::PERIOD`] for the lifetime of one enforcer instance
+/// (one per face and flow: the count starts again when the face or its interceptors are
+/// replaced), with the number of drops counted since the previous line.
+#[derive(Default)]
+struct UnresolvedKeyLog {
+    /// When the last line was written, and the drops since then.
+    state: std::sync::Mutex<(Option<std::time::Instant>, u64)>,
+}
+
+impl UnresolvedKeyLog {
+    const PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
+    /// The part of a peer-supplied suffix that is logged.
+    const SUFFIX_MAX: usize = 64;
+
+    /// Counts a drop, and returns the drops suppressed since the previous line if a line is due.
+    fn due(&self, now: std::time::Instant) -> Option<u64> {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .0
+            .is_some_and(|last| now.saturating_duration_since(last) < Self::PERIOD)
+        {
+            state.1 += 1;
+            return None;
+        }
+        let suppressed = state.1;
+        *state = (Some(now), 0);
+        Some(suppressed)
+    }
+
+    fn warn(&self, msg: &NetworkMessageMut, flow: &str, zid: &ZenohIdProto) {
+        use zenoh_protocol::network::NetworkMessageExt;
+        let Some(suppressed) = self.due(std::time::Instant::now()) else {
+            return;
+        };
+        let kind = match &msg.body {
+            NetworkBodyMut::Push(_) => "Push",
+            NetworkBodyMut::Request(_) => "Request",
+            NetworkBodyMut::Response(_) => "Response",
+            NetworkBodyMut::ResponseFinal(_) => "ResponseFinal",
+            NetworkBodyMut::Interest(_) => "Interest",
+            NetworkBodyMut::Declare(_) => "Declare",
+            NetworkBodyMut::OAM(_) => "OAM",
+        };
+        let key = match msg.wire_expr() {
+            Some(w) => {
+                let suffix: &str = w.suffix.as_ref();
+                let shown: String = suffix.chars().take(Self::SUFFIX_MAX).collect();
+                let more = suffix.len() - shown.len();
+                format!(
+                    "scope {} ({:?}), suffix {:?}{}",
+                    w.scope,
+                    w.mapping,
+                    shown,
+                    if more > 0 {
+                        format!(" and {more} more bytes")
+                    } else {
+                        String::new()
+                    }
+                )
+            }
+            None => "no key expression".to_string(),
+        };
+        tracing::warn!(
+            "Access control ({flow}, {zid}): dropped a {kind} whose key expression cannot be \
+             resolved on this face ({key}): its expression id is not, or no longer, declared, \
+             or the key expression is missing or invalid. {suppressed} more such drops since \
+             the previous line (at most one line per {:?} for this face and flow)",
+            Self::PERIOD,
+        );
+    }
 }
 
 impl EgressAclEnforcer {
@@ -130,6 +208,7 @@ impl EgressAclEnforcer {
                 ..
             }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "egress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(cache, AclMessage::Query, "Query (egress)", token)
@@ -140,6 +219,7 @@ impl EgressAclEnforcer {
             }
             NetworkBodyMut::Response(Response { .. }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "egress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(cache, AclMessage::Reply, "Reply (egress)", token)
@@ -153,6 +233,7 @@ impl EgressAclEnforcer {
                 ..
             }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "egress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(cache, AclMessage::Put, "Put (egress)", token)
@@ -166,6 +247,7 @@ impl EgressAclEnforcer {
                 ..
             }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "egress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(cache, AclMessage::Delete, "Delete (egress)", token)
@@ -179,6 +261,7 @@ impl EgressAclEnforcer {
                 ..
             }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "egress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(
@@ -196,6 +279,7 @@ impl EgressAclEnforcer {
                 ..
             }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "egress", self.context.zid());
                     return false;
                 };
                 // Undeclaration filtering diverges between ingress and egress:
@@ -215,6 +299,7 @@ impl EgressAclEnforcer {
                 ..
             }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "egress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(
@@ -232,6 +317,7 @@ impl EgressAclEnforcer {
                 ..
             }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "egress", self.context.zid());
                     return false;
                 };
                 // Undeclaration filtering diverges between ingress and egress:
@@ -251,6 +337,7 @@ impl EgressAclEnforcer {
                 ..
             }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "egress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(
@@ -268,6 +355,7 @@ impl EgressAclEnforcer {
                 ..
             }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "egress", self.context.zid());
                     return false;
                 };
                 // Undeclaration filtering diverges between ingress and egress:
@@ -288,6 +376,7 @@ impl EgressAclEnforcer {
                 ..
             }) if options.tokens() => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "egress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(
@@ -306,6 +395,7 @@ impl EgressAclEnforcer {
                 ..
             }) if options.tokens() => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "egress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(
@@ -324,6 +414,7 @@ impl EgressAclEnforcer {
                 ..
             }) if options.tokens() => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "egress", self.context.zid());
                     return false;
                 };
                 // Note: options are set for InterestMode::Final for internal use only by egress interceptors.
@@ -365,6 +456,7 @@ impl EgressAclEnforcer {
 
 struct IngressAclEnforcer {
     context: Arc<AclContext>,
+    unresolved: UnresolvedKeyLog,
     #[cfg(feature = "stats")]
     stats: zenoh_stats::DropStats,
 }
@@ -459,6 +551,7 @@ impl IngressAclEnforcer {
                 ..
             }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "ingress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(cache, AclMessage::Query, "Query (ingress)", token)
@@ -469,6 +562,7 @@ impl IngressAclEnforcer {
             }
             NetworkBodyMut::Response(Response { .. }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "ingress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(cache, AclMessage::Reply, "Reply (ingress)", token)
@@ -482,6 +576,7 @@ impl IngressAclEnforcer {
                 ..
             }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "ingress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(cache, AclMessage::Put, "Put (ingress)", token)
@@ -495,6 +590,7 @@ impl IngressAclEnforcer {
                 ..
             }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "ingress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(
@@ -512,6 +608,7 @@ impl IngressAclEnforcer {
                 ..
             }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "ingress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(
@@ -547,6 +644,7 @@ impl IngressAclEnforcer {
                 ..
             }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "ingress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(
@@ -582,6 +680,7 @@ impl IngressAclEnforcer {
                 ..
             }) => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "ingress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(
@@ -619,6 +718,7 @@ impl IngressAclEnforcer {
                 ..
             }) if options.tokens() => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "ingress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(
@@ -637,6 +737,7 @@ impl IngressAclEnforcer {
                 ..
             }) if options.tokens() => {
                 let Some(token) = ctx.full_keyexpr(msg) else {
+                    self.unresolved.warn(msg, "ingress", self.context.zid());
                     return false;
                 };
                 if self.cached_result_or_action(
@@ -829,6 +930,7 @@ impl InterceptorFactoryTrait for AclEnforcer {
             return (None, None);
         };
         let ingress_interceptor = Box::new(IngressAclEnforcer {
+            unresolved: UnresolvedKeyLog::default(),
             context: Arc::new(AclContext {
                 policy_enforcer: self.enforcer.clone(),
                 subject: auth_subjects.clone(),
@@ -839,6 +941,7 @@ impl InterceptorFactoryTrait for AclEnforcer {
             stats: stats.clone(),
         });
         let egress_interceptor = Box::new(EgressAclEnforcer {
+            unresolved: UnresolvedKeyLog::default(),
             context: Arc::new(AclContext {
                 policy_enforcer: self.enforcer.clone(),
                 subject: auth_subjects,

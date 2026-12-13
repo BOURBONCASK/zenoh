@@ -41,7 +41,10 @@ use zenoh_protocol::{
     zenoh::{Del, PushBody, Put, Query, RequestBody},
 };
 
-use super::{AclContext, AclEnforcer, AuthSubject, Cache, EgressAclEnforcer, IngressAclEnforcer};
+use super::{
+    AclContext, AclEnforcer, AuthSubject, Cache, EgressAclEnforcer, IngressAclEnforcer,
+    UnresolvedKeyLog,
+};
 use crate::{
     config::WhatAmI,
     net::routing::{
@@ -936,11 +939,13 @@ fn chain(context: Arc<AclContext>) -> InterceptorsChain {
     let interceptor: Interceptor = match context.flow {
         InterceptorFlow::Ingress => Box::new(IngressAclEnforcer {
             context,
+            unresolved: UnresolvedKeyLog::default(),
             #[cfg(feature = "stats")]
             stats: drop_stats(),
         }),
         InterceptorFlow::Egress => Box::new(EgressAclEnforcer {
             context,
+            unresolved: UnresolvedKeyLog::default(),
             #[cfg(feature = "stats")]
             stats: drop_stats(),
         }),
@@ -1612,4 +1617,15 @@ fn access_control_cost_of_a_new_face_and_of_first_use() {
         );
         drop(entries);
     }
+}
+
+#[test]
+fn unresolved_key_log_writes_at_most_one_line_per_period_with_the_count() {
+    let log = UnresolvedKeyLog::default();
+    let t0 = std::time::Instant::now();
+    assert_eq!(log.due(t0), Some(0));
+    assert_eq!(log.due(t0 + std::time::Duration::from_secs(1)), None);
+    assert_eq!(log.due(t0 + std::time::Duration::from_secs(9)), None);
+    assert_eq!(log.due(t0 + UnresolvedKeyLog::PERIOD), Some(2));
+    assert_eq!(log.due(t0 + UnresolvedKeyLog::PERIOD), None);
 }

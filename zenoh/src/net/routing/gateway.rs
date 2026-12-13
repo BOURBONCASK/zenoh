@@ -433,7 +433,9 @@ impl Gateway {
                     tables.hats.map_ref(|hat| hat.new_face()),
                 )
                 .whatami(whatami)
-                .ingress_interceptors(ingress.clone());
+                .ingress_interceptors(ingress.clone())
+                // a transport whose links cannot be read is closing: no ids is the safe side
+                .priority_streams(transport.has_priority_streams().unwrap_or(true));
 
                 #[cfg(feature = "stats")]
                 let builder = {

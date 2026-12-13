@@ -477,6 +477,13 @@ impl TransportUnicastTrait for TransportUnicastUniversal {
             .collect()
     }
 
+    fn has_priority_streams(&self) -> bool {
+        zread!(self.links)
+            .get_links()
+            .iter()
+            .any(|l| l.link.link.supports_priorities())
+    }
+
     fn get_auth_ids(&self) -> TransportAuthId {
         let mut transport_auth_id = TransportAuthId::new(self.get_zid());
         // Convert LinkUnicast auth ids to AuthId
