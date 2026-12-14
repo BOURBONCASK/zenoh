@@ -11,7 +11,14 @@
 // Contributors:
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
-use std::{any::Any, cell::OnceCell, sync::Arc};
+use std::{
+    any::Any,
+    cell::OnceCell,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use arc_swap::ArcSwapOption;
 use zenoh_link::Link;
@@ -39,6 +46,8 @@ pub struct DeMux {
     pub(crate) transport: Option<TransportUnicast>,
     pub(crate) interceptor: Arc<ArcSwapOption<InterceptorsChain>>,
     zid: ZenohIdProto,
+    /// Whether the transport's first link was notified, see [`DeMux::link_set_warning`].
+    first_link_notified: AtomicBool,
 }
 
 impl DeMux {
@@ -53,7 +62,35 @@ impl DeMux {
             transport,
             interceptor,
             zid,
+            first_link_notified: AtomicBool::new(false),
         }
+    }
+
+    /// The warning to log when a link notification shows the transport no longer one ordered
+    /// stream although the face uses expression ids (see `FaceState::no_key_ids`); nothing else
+    /// changes. Never for the transport's first link: its notification comes once, before any
+    /// other (the transport holds its status lock until then), and a first link that already
+    /// failed, or a LowLatency link lock that is busy, also reads as not ordered. Afterwards at
+    /// most once per face, best-effort: a snapshot of the links.
+    pub(crate) fn link_set_warning(&self, link: &Link) -> Option<String> {
+        if !self.first_link_notified.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        let face = &self.face.state;
+        (!face.no_key_ids
+            && self
+                .transport
+                .as_ref()
+                .is_some_and(|t| matches!(t.has_one_ordered_stream(), Ok(false)))
+            && !face.link_set_changed.swap(true, Ordering::Relaxed))
+        .then(|| {
+            format!(
+                "A link joined the transport with {} after its face started using expression \
+                 ids, and the transport is no longer one ordered stream: messages that use an id \
+                 can be read before its declaration ({link})",
+                face.zid
+            )
+        })
     }
 }
 
@@ -228,7 +265,11 @@ impl TransportPeerEventHandler for DeMux {
         Ok(())
     }
 
-    fn new_link(&self, _link: Link) {}
+    fn new_link(&self, link: Link) {
+        if let Some(warning) = self.link_set_warning(&link) {
+            tracing::warn!("{warning}");
+        }
+    }
 
     fn del_link(&self, _link: Link) {}
 

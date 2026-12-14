@@ -434,3 +434,69 @@ impl fmt::Display for LinkUnicastWithOpenAck {
         }
     }
 }
+
+/// Whether a transport with these links, each given as (reliable, streamed, one stream per
+/// priority), sends everything on one ordered reliable stream: exactly one link, reliable and
+/// streamed, without a stream per priority, and no negotiated multilink (`multilink`); without
+/// it a link can still join later, so this classifies the current links only. A
+/// datagram companion (QUIC mixed reliability) is a second, unreliable link.
+pub(crate) fn is_one_ordered_stream(
+    multilink: bool,
+    links: impl IntoIterator<Item = (bool, bool, bool)>,
+) -> bool {
+    let mut links = links.into_iter();
+    match (links.next(), links.next()) {
+        (Some((reliable, streamed, priority_streams)), None) => {
+            !multilink && reliable && streamed && !priority_streams
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_one_ordered_stream;
+
+    // (reliable, streamed, one stream per priority)
+    const TCP: (bool, bool, bool) = (true, true, false);
+    const QUIC_ONE_STREAM: (bool, bool, bool) = (true, true, false);
+    const QUIC_MULTISTREAM: (bool, bool, bool) = (true, true, true);
+    const QUIC_DATAGRAMS: (bool, bool, bool) = (false, false, false);
+    const UDP: (bool, bool, bool) = (false, false, false);
+
+    #[test]
+    fn one_reliable_streamed_link_without_priority_streams_is_ordered() {
+        assert!(is_one_ordered_stream(false, [TCP]));
+        assert!(is_one_ordered_stream(false, [QUIC_ONE_STREAM]));
+    }
+
+    #[test]
+    fn per_priority_streams_are_not_one_ordered_stream() {
+        assert!(!is_one_ordered_stream(false, [QUIC_MULTISTREAM]));
+    }
+
+    #[test]
+    fn mixed_reliability_is_not_one_ordered_stream() {
+        // `multistream=0` with `mixed_rel=1`: best effort goes on datagrams
+        assert!(!is_one_ordered_stream(
+            false,
+            [QUIC_ONE_STREAM, QUIC_DATAGRAMS]
+        ));
+        assert!(!is_one_ordered_stream(
+            false,
+            [QUIC_MULTISTREAM, QUIC_DATAGRAMS]
+        ));
+    }
+
+    #[test]
+    fn a_transport_that_can_gain_links_is_not_one_ordered_stream() {
+        assert!(!is_one_ordered_stream(true, [TCP]));
+        assert!(!is_one_ordered_stream(false, [TCP, TCP]));
+    }
+
+    #[test]
+    fn an_unreliable_or_missing_link_is_not_one_ordered_stream() {
+        assert!(!is_one_ordered_stream(false, [UDP]));
+        assert!(!is_one_ordered_stream(false, []));
+    }
+}

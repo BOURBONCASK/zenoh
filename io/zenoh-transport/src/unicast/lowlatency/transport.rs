@@ -209,6 +209,22 @@ impl TransportUnicastTrait for TransportUnicastLowlatency {
         guard.as_ref().map(|l| vec![l.link()]).unwrap_or_default()
     }
 
+    fn has_one_ordered_stream(&self) -> bool {
+        // one link at most; a lock that is busy is answered on the safe side
+        self.link.try_read().is_ok_and(|link| {
+            crate::unicast::link::is_one_ordered_stream(
+                false,
+                link.iter().map(|l| {
+                    (
+                        l.link.is_reliable(),
+                        l.link.is_streamed(),
+                        l.link.supports_priorities(),
+                    )
+                }),
+            )
+        })
+    }
+
     fn get_zid(&self) -> ZenohIdProto {
         self.config.zid
     }
