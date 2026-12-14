@@ -925,3 +925,33 @@ fn limitation_a_declaration_addressed_by_an_id_we_released_in_flight_is_dropped(
 
     assert!(!has_queryable_on(&peer, "a/b"));
 }
+
+/// Device shape: the S100 router with the X5 as a peer in its south region. The X5 declared `a/b`
+/// to the router as its id 5 and asked for declarations under `a/**`; the router has no id of its
+/// own for `a/b`, so its declarations of `a/b` to the X5 carry the full key: never the X5's id 5,
+/// and no new id of the router's.
+#[test]
+fn should_declare_to_a_south_peer_with_the_full_key_a_key_only_the_peer_has_an_id_for() {
+    try_init_tracing_subscriber();
+    let router = HarnessBuilder::new()
+        .mode(WhatAmI::Router)
+        .subregions([Region::Local, Region::default_south(WhatAmI::Peer)])
+        .build();
+    let x5 = router.new_face(
+        FaceDef::default()
+            .mode(WhatAmI::Peer)
+            .region(Region::default_south(WhatAmI::Peer)),
+    );
+    x5.declare_keyexpr(None, 5, "a/b");
+    x5.interest(1, InterestMode::Future, InterestOptions::ALL, "a/**");
+    x5.recorder().clear();
+    let session = router.new_session();
+
+    session.declare_subscriber(None, 1, "a/b");
+    session.declare_queryable(None, 2, "a/b", QueryableInfoType::DEFAULT);
+    session.declare_token(None, 3, "a/b");
+
+    let full = (EMPTY_EXPR_ID, "a/b".to_string(), Mapping::Sender);
+    assert_eq!(declared_keys(&x5), vec![full.clone(), full.clone(), full]);
+    assert_eq!(local_id(&x5, "a/b"), None);
+}
