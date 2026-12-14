@@ -14,6 +14,7 @@
 
 mod interceptor_cache;
 mod link_weights;
+mod ordered_stream;
 
 mod query_reply;
 mod session;

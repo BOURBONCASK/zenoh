@@ -74,6 +74,11 @@ pub(crate) trait TransportUnicastTrait: Send + Sync {
     fn get_whatami(&self) -> WhatAmI;
     fn get_callback(&self) -> Option<Arc<dyn TransportPeerEventHandler>>;
     fn get_links(&self) -> Vec<Link>;
+    /// Whether everything this transport sends is now written on one ordered reliable stream:
+    /// see [`super::TransportUnicast::has_one_ordered_stream`]. By default no, the safe side.
+    fn has_one_ordered_stream(&self) -> bool {
+        false
+    }
     fn get_auth_ids(&self) -> super::authentication::TransportAuthId;
     #[cfg(feature = "shared-memory")]
     fn is_shm(&self) -> bool;

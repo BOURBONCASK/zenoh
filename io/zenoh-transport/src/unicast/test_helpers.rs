@@ -48,6 +48,7 @@ pub struct MockTransportUnicastInner {
     zid: ZenohIdProto,
     whatami: WhatAmI,
     on_schedule: Arc<dyn Fn(NetworkMessage) + Send + Sync>,
+    priority_streams: bool,
 }
 
 impl fmt::Debug for MockTransportUnicastInner {
@@ -84,8 +85,19 @@ impl TransportUnicastTrait for MockTransportUnicastInner {
         vec![]
     }
 
+    fn has_one_ordered_stream(&self) -> bool {
+        !self.priority_streams
+    }
+
     fn get_auth_ids(&self) -> TransportAuthId {
-        unimplemented!("MockTransportUnicastInner::get_auth_ids")
+        // the protocol of the mock link: QUIC if it carries each priority on its own stream
+        let mut ids = TransportAuthId::new(self.zid);
+        ids.push_link_auth_id(if self.priority_streams {
+            zenoh_link::LinkAuthId::Quic(None)
+        } else {
+            zenoh_link::LinkAuthId::Tcp
+        });
+        ids
     }
 
     #[cfg(feature = "shared-memory")]
@@ -170,10 +182,21 @@ pub fn mock_transport_unicast(
     whatami: WhatAmI,
     on_schedule: Arc<dyn Fn(NetworkMessage) + Send + Sync>,
 ) -> (TransportUnicast, Arc<MockTransportUnicastInner>) {
+    mock_transport_unicast_with(zid, whatami, false, on_schedule)
+}
+
+/// A mock transport whose link carries each priority on its own stream if `priority_streams`.
+pub fn mock_transport_unicast_with(
+    zid: ZenohIdProto,
+    whatami: WhatAmI,
+    priority_streams: bool,
+    on_schedule: Arc<dyn Fn(NetworkMessage) + Send + Sync>,
+) -> (TransportUnicast, Arc<MockTransportUnicastInner>) {
     let inner = Arc::new(MockTransportUnicastInner {
         zid,
         whatami,
         on_schedule,
+        priority_streams,
     });
     let erased: Arc<dyn TransportUnicastTrait> = inner.clone();
     let transport = TransportUnicast::from(&erased);

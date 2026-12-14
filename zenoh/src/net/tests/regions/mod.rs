@@ -33,6 +33,7 @@ mod leaf_overlap;
 mod leaf_owner_loss;
 mod leaf_routers;
 mod leaf_snapshot_echo;
+mod no_ids_unordered;
 mod nodeidx_reuse;
 mod oam;
 mod owner_loss;
@@ -1073,12 +1074,13 @@ impl Harness {
 
         assert_ne!(cfg.region, Region::Local);
 
-        use zenoh_transport::unicast::test_helpers::mock_transport_unicast;
+        use zenoh_transport::unicast::test_helpers::mock_transport_unicast_with;
 
         let rec = recorder.clone();
-        let (mock_transport, mock_inner) = mock_transport_unicast(
+        let (mock_transport, mock_inner) = mock_transport_unicast_with(
             cfg.zid,
             cfg.mode,
+            cfg.priority_streams,
             Arc::new(move |msg| match msg.body {
                 NetworkBody::Push(mut p) => {
                     Primitives::send_push_consume(&*rec, &mut p, msg.reliability, true)
@@ -1116,6 +1118,8 @@ pub(crate) struct FaceDef {
     pub(crate) mode: WhatAmI,
     pub(crate) remote_bound: Bound,
     pub(crate) zid: ZenohIdProto,
+    /// Whether the mock link carries each priority on its own stream (QUIC multistream).
+    pub(crate) priority_streams: bool,
 }
 
 impl FaceDef {
@@ -1136,6 +1140,11 @@ impl FaceDef {
 
     pub(crate) fn zid(mut self, zid: ZenohIdProto) -> Self {
         self.zid = zid;
+        self
+    }
+
+    pub(crate) fn priority_streams(mut self, priority_streams: bool) -> Self {
+        self.priority_streams = priority_streams;
         self
     }
 }

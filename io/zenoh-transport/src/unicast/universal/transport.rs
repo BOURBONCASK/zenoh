@@ -461,6 +461,26 @@ impl TransportUnicastTrait for TransportUnicastUniversal {
             .collect()
     }
 
+    fn has_one_ordered_stream(&self) -> bool {
+        // with multilink, links can join the transport later
+        #[cfg(feature = "transport_multilink")]
+        let multilink = self.config.multilink.is_some();
+        #[cfg(not(feature = "transport_multilink"))]
+        let multilink = false;
+        let links = zread!(self.links);
+        let links = links.get_links();
+        crate::unicast::link::is_one_ordered_stream(
+            multilink,
+            links.iter().map(|l| {
+                (
+                    l.link.link.is_reliable(),
+                    l.link.link.is_streamed(),
+                    l.link.link.supports_priorities(),
+                )
+            }),
+        )
+    }
+
     fn get_auth_ids(&self) -> TransportAuthId {
         let mut transport_auth_id = TransportAuthId::new(self.get_zid());
         // Convert LinkUnicast auth ids to AuthId
