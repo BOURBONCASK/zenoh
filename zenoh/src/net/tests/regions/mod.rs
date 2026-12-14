@@ -30,6 +30,7 @@ mod expr_id_reclaim;
 mod forwarding;
 mod interest;
 mod leaf_uplink;
+mod no_ids_unordered;
 mod nodeidx_reuse;
 mod oam;
 mod owner_loss;

@@ -77,9 +77,9 @@ pub(crate) trait TransportUnicastTrait: Send + Sync {
     fn get_local_whatami(&self) -> WhatAmI;
     fn get_callback(&self) -> Option<Arc<dyn TransportPeerEventHandler>>;
     fn get_links(&self) -> Vec<Link>;
-    /// Whether a link of this transport carries each priority on its own stream (e.g. QUIC
-    /// multistream), so that messages of different priorities can be read out of order.
-    fn has_priority_streams(&self) -> bool {
+    /// Whether everything this transport sends is now written on one ordered reliable stream:
+    /// see [`super::TransportUnicast::has_one_ordered_stream`]. By default no, the safe side.
+    fn has_one_ordered_stream(&self) -> bool {
         false
     }
     fn get_auth_ids(&self) -> super::authentication::TransportAuthId;

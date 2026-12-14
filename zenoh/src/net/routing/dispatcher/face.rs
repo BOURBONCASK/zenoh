@@ -239,21 +239,32 @@ pub struct FaceState {
     pub(crate) is_local: bool,
     /// Whether the face was closed, see [`FaceState::is_closed`].
     closed: AtomicBool,
-    /// Whether no expression id is declared or used on this face, in either direction: it is the
-    /// uplink of this node (this node is south of it) and its link carries each priority on its
-    /// own stream (QUIC multistream). There a `DeclareKeyExpr`, sent at Control priority, can be
-    /// read after a message that uses its id; and an id that one side releases or reuses can
-    /// cross a message that the other side sent with it. With full keys neither can happen: this
-    /// node allocates and uses no id toward the face, and asks the remote for no key expressions
-    /// in its interests (the remote, for which the face is south, then allocates none).
+    /// Whether this node declares and uses no expression id toward this face (egress), because
+    /// what it sends there is not written on one ordered stream
+    /// (`TransportUnicast::has_one_ordered_stream` is false when the face is created:
+    /// per-priority streams, a datagram companion, multilink, UDP multicast). An expression id needs one ordered channel between
+    /// its declaration, its uses and its release: otherwise a `DeclareKeyExpr`, sent at Control
+    /// priority, can be read after a message of another priority that uses the id, and a message
+    /// that uses an id can be read after the id was released and given to another key.
     ///
-    /// Supported: an uplink made of one reliable QUIC link, whose stream mode (per-priority
-    /// streams or one stream) is negotiated when the link is opened. The flag is computed once,
-    /// when the face is created over that first link, and does not change: a change of stream
-    /// mode takes a new transport, hence a new face. Not covered: a link added to a live
-    /// transport (with `transport.unicast.max_links` > 1), and the QUIC mixed-reliability
-    /// datagram path, which are separate ordering domains.
+    /// On such a face this node allocates no id, whatever key expressions the face's interests
+    /// ask for, encodes no id in what it sends (neither its own nor one the face declared), and
+    /// its interests sent there do not ask for key expressions. Ingress is unchanged: a
+    /// `DeclareKeyExpr` from the face is still registered and the face's own ids resolved, so a
+    /// peer without this rule keeps working as far as its own ordering allows.
+    ///
+    /// Computed once, when the face is created, from a snapshot of the transport's links. It
+    /// assumes that the same ordered send stream carries everything to the face for its whole
+    /// life. That holds where each pair of nodes is connected by one link dialed one way; it is
+    /// not enforced (see `TransportUnicast::has_one_ordered_stream`). A link that joins later and
+    /// makes the transport read as not ordered is reported once, best-effort (see
+    /// [`FaceState::link_set_changed`]); a replacement of the same class (a reconnect while the
+    /// first link is being removed) changes the stream and is not detected.
     pub(crate) no_key_ids: bool,
+    /// Set when, after the transport's first link, a link joined the transport of a face that
+    /// uses expression ids and the transport then read as not one ordered stream; only to report
+    /// it once. Nothing else changes.
+    pub(crate) link_set_changed: AtomicBool,
     #[cfg(feature = "stats")]
     pub(crate) stats: Option<zenoh_stats::TransportStats>,
 }
@@ -291,6 +302,7 @@ impl FaceStateBuilder {
             is_local: false,
             closed: AtomicBool::new(false),
             no_key_ids: false,
+            link_set_changed: AtomicBool::new(false),
             #[cfg(feature = "stats")]
             stats: None,
         })
@@ -314,11 +326,10 @@ impl FaceStateBuilder {
         self
     }
 
-    /// See [`FaceState::no_key_ids`]: `priority_streams` tells whether the link of the face
-    /// carries each priority on its own stream.
-    pub(crate) fn priority_streams(mut self, priority_streams: bool) -> Self {
-        self.0.no_key_ids =
-            priority_streams && self.0.region.bound().is_north() && self.0.remote_bound.is_south();
+    /// See [`FaceState::no_key_ids`]: whether what this node sends to the face travels on one
+    /// ordered reliable stream.
+    pub(crate) fn one_ordered_stream(mut self, one_ordered_stream: bool) -> Self {
+        self.0.no_key_ids = !one_ordered_stream;
         self
     }
 

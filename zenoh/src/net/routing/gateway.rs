@@ -435,7 +435,7 @@ impl Gateway {
                 .whatami(whatami)
                 .ingress_interceptors(ingress.clone())
                 // a transport whose links cannot be read is closing: no ids is the safe side
-                .priority_streams(transport.has_priority_streams().unwrap_or(true));
+                .one_ordered_stream(transport.has_one_ordered_stream().unwrap_or(false));
 
                 #[cfg(feature = "stats")]
                 let builder = {
@@ -516,6 +516,8 @@ impl Gateway {
             mux.clone(),
             tables.hats.map_ref(|hat| hat.new_face()),
         )
+        // UDP multicast: datagrams, no ordered stream (see `FaceState::no_key_ids`)
+        .one_ordered_stream(false)
         .multicast_group(transport);
 
         #[cfg(feature = "stats")]
@@ -571,6 +573,8 @@ impl Gateway {
             Arc::new(DummyPrimitives),
             tables.hats.map_ref(|hat| hat.new_face()),
         )
+        // UDP multicast: datagrams, no ordered stream (see `FaceState::no_key_ids`)
+        .one_ordered_stream(false)
         .multicast_group(transport)
         .ingress_interceptors(interceptor.clone());
 

@@ -12,13 +12,13 @@
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
 
-//! No expression id on the uplink of a node when its link carries each priority on its own
-//! stream (QUIC multistream).
+//! No expression id on a link that is not one ordered stream, here the uplink of a bridge over
+//! QUIC with one stream per priority (multistream).
 //!
 //! There a `DeclareKeyExpr`, sent at Control priority, can be read after a Push or a Request that
-//! uses its id, which the receiver then drops. The node declares and uses no id toward such an
-//! uplink, and its interests do not ask the remote for key expressions, so that the remote
-//! declares none to it either: both directions carry full keys.
+//! uses its id, which the receiver then drops. Each end declares and uses no id toward the other,
+//! and its interests do not ask for key expressions: both directions carry full keys. Here both
+//! ends carry the rule; `no_ids_unordered.rs` covers an end that does not.
 //!
 //! ```text
 //!   svc ── C          C: the cloud router (a south face for the bridge, no key interests)
@@ -749,10 +749,10 @@ fn should_lose_a_first_use_whose_declaration_is_read_after_it_when_ids_are_used(
     assert_eq!(request_ids(&site.app).len(), 0, "cloud→robot");
 }
 
-/// Only the uplink of a node is concerned: not a south face over a link with priority streams
-/// (e.g. a QUIC client of the cloud), nor an ordered link.
+/// Every face whose link is not one ordered stream carries no id, whatever its bound (a QUIC
+/// client of the cloud, both ends of the uplink); ordered links (the tether) keep them.
 #[test]
-fn should_carry_ids_on_other_faces() {
+fn should_carry_no_ids_on_every_unordered_face_and_ids_on_ordered_ones() {
     try_init_tracing_subscriber();
     let cloud = HarnessBuilder::new()
         .mode(WhatAmI::Router)
@@ -764,11 +764,13 @@ fn should_carry_ids_on_other_faces() {
             .region(CLIENTS)
             .priority_streams(true),
     );
-    assert!(!quic_client.face.state.no_key_ids);
+    assert!(quic_client.face.state.no_key_ids);
+    let tcp_client = cloud.new_face(FaceDef::default().mode(WhatAmI::Client).region(CLIENTS));
+    assert!(!tcp_client.face.state.no_key_ids);
 
     let site = Site::new(Uplink::Leaf, true);
     assert!(site.up.a2b.face.state.no_key_ids);
-    assert!(!site.up.b2a.face.state.no_key_ids);
+    assert!(site.up.b2a.face.state.no_key_ids);
     assert!(!site.tether.a2b.face.state.no_key_ids);
     assert!(!site.tether.b2a.face.state.no_key_ids);
 }

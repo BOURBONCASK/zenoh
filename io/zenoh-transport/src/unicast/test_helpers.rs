@@ -89,8 +89,8 @@ impl TransportUnicastTrait for MockTransportUnicastInner {
         vec![]
     }
 
-    fn has_priority_streams(&self) -> bool {
-        self.priority_streams
+    fn has_one_ordered_stream(&self) -> bool {
+        !self.priority_streams
     }
 
     fn get_auth_ids(&self) -> TransportAuthId {

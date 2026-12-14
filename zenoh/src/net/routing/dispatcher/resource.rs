@@ -1015,7 +1015,7 @@ impl Resource {
 
     #[inline]
     pub fn decl_key(res: &Arc<Resource>, face: &mut Arc<FaceState>) -> WireExpr<'static> {
-        // no ids toward that face, in either direction (see `FaceState::no_key_ids`)
+        // no id of ours toward that face (see `FaceState::no_key_ids`)
         if face.is_local || face.no_key_ids {
             return res.expr().to_string().into();
         }

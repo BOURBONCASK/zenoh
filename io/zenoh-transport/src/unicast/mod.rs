@@ -142,12 +142,28 @@ impl TransportUnicast {
         Ok(transport.get_links())
     }
 
-    /// Whether a link of this transport carries each priority on its own stream (e.g. QUIC
-    /// multistream): messages of different priorities can then be read out of order.
+    /// Whether, now, everything this transport sends is written on one ordered reliable stream,
+    /// so that the remote reads it in the order it was written: exactly one link, reliable and
+    /// streamed, without a stream per priority (QUIC multistream) and without a datagram companion
+    /// (QUIC mixed reliability), and no negotiated multilink. Messages are still scheduled by
+    /// priority before they are written; the guarantee is the single channel.
+    ///
+    /// A classification of the current links, not a promise: without multilink a Universal
+    /// transport admits one inbound link and does not limit outbound ones, so a link dialed the
+    /// other way, or a replacement while the first link is being removed, can join later. A
+    /// caller that relies on the answer for the transport's life assumes its link set does not
+    /// change class, and that the same ordered send stream persists (a replacement of the same
+    /// class reads as true again); the transport does not enforce it.
+    ///
+    /// LowLatency: its single link; it admits no second link and no companion, so negotiated
+    /// multilink does not count there.
+    ///
+    /// `Err` if the transport handle expired (the transport is gone). `Ok(false)` also where the
+    /// links cannot be read without waiting (a LowLatency link lock that is busy): the safe side.
     #[inline(always)]
-    pub fn has_priority_streams(&self) -> ZResult<bool> {
+    pub fn has_one_ordered_stream(&self) -> ZResult<bool> {
         let transport = self.get_inner()?;
-        Ok(transport.has_priority_streams())
+        Ok(transport.has_one_ordered_stream())
     }
 
     pub fn get_auth_ids(&self) -> ZResult<TransportAuthId> {
