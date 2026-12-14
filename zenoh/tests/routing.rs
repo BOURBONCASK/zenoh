@@ -97,6 +97,9 @@ impl Task {
                             let _ = res?;
                         }
                     }
+                    // The put or get can complete without ever returning Pending, so without a yield this loop
+                    // can keep its worker forever and the recipe's timeout timer never runs.
+                    tokio::task::yield_now().await;
                 }
                 println!("Pub task done.");
             }
@@ -147,6 +150,9 @@ impl Task {
                             }
                         }
                     }
+                    // The put or get can complete without ever returning Pending, so without a yield this loop
+                    // can keep its worker forever and the recipe's timeout timer never runs.
+                    tokio::task::yield_now().await;
                 }
                 if counter >= MSG_COUNT {
                     println!("Get got sufficient amount of messages. Done.");
