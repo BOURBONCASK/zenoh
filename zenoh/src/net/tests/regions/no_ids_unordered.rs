@@ -47,15 +47,14 @@ use zenoh_protocol::{
     },
     zenoh::{PushBody, Put},
 };
+use zenoh_transport::unicast::test_helpers::{
+    mock_transport_unicast_with, MockTransportUnicastInner,
+};
 
 use super::{
     try_init_tracing_subscriber, Connection, EstablishedConnection, FaceDef, Harness,
     HarnessBuilder, Message, MockFace,
 };
-use zenoh_transport::unicast::test_helpers::{
-    mock_transport_unicast_with, MockTransportUnicastInner,
-};
-
 use crate::net::primitives::{DeMux, Primitives};
 
 const CLIENTS: Region = Region::South {
