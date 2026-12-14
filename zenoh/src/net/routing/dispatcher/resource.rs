@@ -1013,6 +1013,10 @@ impl Resource {
         })
     }
 
+    /// The key of a declaration, undeclaration or interest sent to `face`: our own id for its
+    /// non-wildcard prefix, the full key when the peer has an id for that prefix and we do not,
+    /// otherwise a new id of ours (declared first) or the full key. Never the peer's id. Data and
+    /// queries use [`Resource::get_best_key`], which may use the peer's id.
     #[inline]
     pub fn decl_key(res: &Arc<Resource>, face: &mut Arc<FaceState>) -> WireExpr<'static> {
         // no ids toward that face, in either direction (see `FaceState::no_key_ids`)
@@ -1027,13 +1031,9 @@ impl Resource {
                     .face_ctxs
                     .get(&face.id)
                 {
-                    if let Some(expr_id) = ctx.remote_expr_id {
-                        return WireExpr {
-                            scope: expr_id,
-                            suffix: wildsuffix.into(),
-                            mapping: Mapping::Receiver,
-                        };
-                    }
+                    // Our own id, if we already have one: we release it ourselves, after the
+                    // messages sent with it under the routing serialization (a message queued
+                    // and flushed after the control lock can still follow its release).
                     if let Some(expr_id) = ctx.local_expr_id {
                         nonwild_prefix.mark_expr_id_used();
                         return WireExpr {
@@ -1041,6 +1041,13 @@ impl Resource {
                             suffix: wildsuffix.into(),
                             mapping: Mapping::Sender,
                         };
+                    }
+                    // The peer declared this prefix and we have no id for it: the full key.
+                    // Not the peer's id, which it may release while our declaration is in
+                    // flight (lost for good), and not a new id of ours, as each end's mapping
+                    // of the other's id would keep both from ever being released.
+                    if ctx.remote_expr_id.is_some() {
+                        return res.expr().to_string().into();
                     }
                 }
                 if face.region.bound().is_north()
