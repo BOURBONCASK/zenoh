@@ -1620,12 +1620,20 @@ fn access_control_cost_of_a_new_face_and_of_first_use() {
 }
 
 #[test]
-fn unresolved_key_log_writes_at_most_one_line_per_period_with_the_count() {
+fn unresolved_key_log_writes_at_most_one_line_per_period_with_the_counts_by_kind() {
     let log = UnresolvedKeyLog::default();
+    let (push, declare) = (0, 5);
     let t0 = std::time::Instant::now();
-    assert_eq!(log.due(t0), Some(0));
-    assert_eq!(log.due(t0 + std::time::Duration::from_secs(1)), None);
-    assert_eq!(log.due(t0 + std::time::Duration::from_secs(9)), None);
-    assert_eq!(log.due(t0 + UnresolvedKeyLog::PERIOD), Some(2));
-    assert_eq!(log.due(t0 + UnresolvedKeyLog::PERIOD), None);
+    assert_eq!(log.due(t0, declare), Some([0; 7]));
+    assert_eq!(log.due(t0 + std::time::Duration::from_secs(1), push), None);
+    assert_eq!(
+        log.due(t0 + std::time::Duration::from_secs(9), declare),
+        None
+    );
+    assert_eq!(
+        log.due(t0 + UnresolvedKeyLog::PERIOD, push),
+        Some([1, 0, 0, 0, 0, 1, 0])
+    );
+    assert_eq!(log.due(t0 + UnresolvedKeyLog::PERIOD, declare), None);
+    assert_eq!(UnresolvedKeyLog::KINDS[declare], "Declare");
 }
