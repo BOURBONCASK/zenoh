@@ -1,4 +1,4 @@
-//! Verification test (local only, not for upstream): a late close of a transport whose last link
+//! Regression test: a late close of a transport whose last link
 //! was removed must not remove the router adjacency of the transport that replaced it.
 //!
 //! Router A accepts router B through a forwarder. A removes its only link to B and is held, by
@@ -14,8 +14,9 @@ use std::{
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
+    thread::JoinHandle,
     time::Duration,
 };
 
@@ -41,11 +42,16 @@ fn config(zid: &str) -> Config {
     c
 }
 
-/// Forwards connections to `target`; while `held`, closes each one at once.
+/// Forwards connections to `target`; while `held`, closes each one at once. Dropping it stops
+/// the accept loop, shuts the forwarded streams down and joins every thread it started.
 struct Forwarder {
     endpoint: String,
     connections: Arc<AtomicUsize>,
     held: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    streams: Arc<Mutex<Vec<TcpStream>>>,
+    threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    accept: Option<JoinHandle<()>>,
 }
 
 fn forwarder(target: String) -> Forwarder {
@@ -53,9 +59,16 @@ fn forwarder(target: String) -> Forwarder {
     let endpoint = format!("tcp/{}", listener.local_addr().unwrap());
     let connections = Arc::new(AtomicUsize::new(0));
     let held = Arc::new(AtomicBool::new(false));
-    let (c, h) = (connections.clone(), held.clone());
-    std::thread::spawn(move || {
+    let stop = Arc::new(AtomicBool::new(false));
+    let streams = Arc::new(Mutex::new(Vec::new()));
+    let threads = Arc::new(Mutex::new(Vec::new()));
+    let (c, h, st) = (connections.clone(), held.clone(), stop.clone());
+    let (ss, ts) = (streams.clone(), threads.clone());
+    let accept = std::thread::spawn(move || {
         for client in listener.incoming() {
+            if st.load(Ordering::SeqCst) {
+                return;
+            }
             let Ok(client) = client else { continue };
             c.fetch_add(1, Ordering::SeqCst);
             if h.load(Ordering::SeqCst) {
@@ -66,28 +79,54 @@ fn forwarder(target: String) -> Forwarder {
                 let _ = client.shutdown(Shutdown::Both);
                 continue;
             };
-            splice(client, server);
+            ss.lock()
+                .unwrap()
+                .extend([client.try_clone().unwrap(), server.try_clone().unwrap()]);
+            ts.lock().unwrap().extend(splice(client, server));
         }
     });
     Forwarder {
         endpoint,
         connections,
         held,
+        stop,
+        streams,
+        threads,
+        accept: Some(accept),
     }
 }
 
-fn splice(client: TcpStream, server: TcpStream) {
+impl Drop for Forwarder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // wake the accept loop so that it sees `stop`
+        let _ = TcpStream::connect(self.endpoint.trim_start_matches("tcp/"));
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.join();
+        }
+        for s in self.streams.lock().unwrap().drain(..) {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+        for t in self.threads.lock().unwrap().drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+fn splice(client: TcpStream, server: TcpStream) -> [JoinHandle<()>; 2] {
     let (client_out, server_out) = (client.try_clone().unwrap(), server.try_clone().unwrap());
-    std::thread::spawn(move || {
-        let (mut from, mut to) = (client, server_out);
-        let _ = io::copy(&mut from, &mut to);
-        let _ = to.shutdown(Shutdown::Write);
-    });
-    std::thread::spawn(move || {
-        let (mut from, mut to) = (server, client_out);
-        let _ = io::copy(&mut from, &mut to);
-        let _ = to.shutdown(Shutdown::Write);
-    });
+    [
+        std::thread::spawn(move || {
+            let (mut from, mut to) = (client, server_out);
+            let _ = io::copy(&mut from, &mut to);
+            let _ = to.shutdown(Shutdown::Write);
+        }),
+        std::thread::spawn(move || {
+            let (mut from, mut to) = (server, client_out);
+            let _ = io::copy(&mut from, &mut to);
+            let _ = to.shutdown(Shutdown::Write);
+        }),
+    ]
 }
 
 fn static_runtime(s: &crate::Session) -> Runtime {
@@ -137,9 +176,10 @@ async fn routes(a: &crate::Session, b: &crate::Session, key: &str) -> (bool, boo
         }
         if !put_ok {
             ztimeout!(a.put(&skey, "a")).unwrap();
-            put_ok = tokio::time::timeout(Duration::from_millis(200), subscriber.recv_async())
-                .await
-                .is_ok();
+            put_ok = matches!(
+                tokio::time::timeout(Duration::from_millis(200), subscriber.recv_async()).await,
+                Ok(Ok(_))
+            );
         }
     }
     answer.abort();
@@ -205,7 +245,9 @@ async fn run(late: bool, za: &str, zb: &str) {
     if !late {
         // control: the held removal ends before B can redial
         gate.open();
-        let _ = ztimeout!(removal.take().unwrap());
+        ztimeout!(removal.take().unwrap())
+            .unwrap()
+            .expect("the held removal of the last link failed");
     }
 
     // 3. B redials; A accepts the replacement and its graph edge to B is back
@@ -225,7 +267,9 @@ async fn run(late: bool, za: &str, zb: &str) {
     if late {
         // 4. the held removal goes on and deletes the old transport
         gate.open();
-        let _ = ztimeout!(removal.take().unwrap());
+        ztimeout!(removal.take().unwrap())
+            .unwrap()
+            .expect("the held removal of the last link failed");
     }
     println!("LATE-CLOSE STEP late={late}: held removal ended");
     tokio::time::sleep(Duration::from_millis(500)).await;

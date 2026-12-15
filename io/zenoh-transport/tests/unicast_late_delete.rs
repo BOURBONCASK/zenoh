@@ -143,15 +143,16 @@ async fn late_delete_keeps_reconnected_transport() {
     let (entered_tx, entered_rx) = mpsc::channel();
     let entered = Arc::new(Mutex::new(entered_rx));
     let (release_tx, release_rx) = mpsc::channel();
+    let gate = Arc::new(GateClosed {
+        calls: AtomicUsize::new(0),
+        entered: Mutex::new(entered_tx),
+        release: Mutex::new(release_rx),
+    });
     let connect_manager = TransportManager::builder()
         .whatami(WhatAmI::Peer)
         .zid(ZenohIdProto::try_from([2]).unwrap())
         .build_test(Arc::new(SHGateClosed {
-            first: Mutex::new(Some(Arc::new(GateClosed {
-                calls: AtomicUsize::new(0),
-                entered: Mutex::new(entered_tx),
-                release: Mutex::new(release_rx),
-            }))),
+            first: Mutex::new(Some(gate.clone())),
         }))
         .unwrap();
     let old = ztimeout!(connect_manager.open_transport_unicast(endpoint.clone())).unwrap();
@@ -172,12 +173,10 @@ async fn late_delete_keeps_reconnected_transport() {
     });
     assert!(futures::poll!(second.as_mut()).is_pending());
 
-    // The first teardown finishes and unregisters the old transport. The second one
-    // stops in its own `closed()` notification, right before its last step.
+    // The first teardown finishes and unregisters the old transport. The second one is
+    // not polled again until the peer has connected again, so that its last step runs late.
     release_tx.send(()).unwrap();
     ztimeout!(first).unwrap();
-    let second = tokio::spawn(second);
-    assert_eq!(next_closed(&entered).await, 1);
 
     // The peer connects again. Retry: the listener may still be closing its side.
     assert!(connect_manager
@@ -202,9 +201,14 @@ async fn late_delete_keeps_reconnected_transport() {
         .await
         .is_some());
 
-    // Let the second teardown of the old transport finish.
-    release_tx.send(()).unwrap();
-    ztimeout!(second).unwrap();
+    // Let the second teardown of the old transport finish. The closure was notified
+    // once, by the first teardown: the second one must not notify it again.
+    ztimeout!(tokio::spawn(second)).unwrap();
+    assert_eq!(
+        gate.calls.load(Ordering::SeqCst),
+        1,
+        "the late teardown notified the closure of the old transport again"
+    );
 
     assert!(
         connect_manager
