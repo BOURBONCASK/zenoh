@@ -63,6 +63,8 @@ impl TransportUnicastUniversal {
             }
         }
 
+        #[cfg(feature = "test")]
+        crate::unicast::test_helpers::declare_gate(&self.manager.config.zid, &msg);
         callback.handle_message(msg)
     }
 
