@@ -34,6 +34,7 @@ mod no_ids_unordered;
 mod nodeidx_reuse;
 mod oam;
 mod owner_loss;
+mod prefix_withdrawal;
 mod uplink_no_key_ids;
 
 use std::{
