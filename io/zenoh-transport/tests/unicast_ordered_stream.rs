@@ -15,7 +15,7 @@
 //! `TransportUnicast::has_one_ordered_stream` on real TCP links: what a caller sees when the
 //! transport is created, and that it is a classification of the current links, which admission
 //! does not keep (a link dialed the other way still joins without multilink).
-#![cfg(feature = "transport_tcp")]
+#![cfg(all(feature = "transport_tcp", feature = "transport_multilink"))]
 use std::{
     any::Any,
     convert::TryFrom,
