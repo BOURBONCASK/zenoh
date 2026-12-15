@@ -49,6 +49,8 @@ use crate::{
 pub(crate) struct ClosableCallback {
     callback: OnceLock<Arc<dyn TransportPeerEventHandler>>,
     closed: AtomicBool,
+    /// Set by the one deletion that notifies the closure: the notification is given once.
+    notified: AtomicBool,
 }
 
 impl ClosableCallback {
@@ -56,6 +58,7 @@ impl ClosableCallback {
         ClosableCallback {
             callback: OnceLock::new(),
             closed: AtomicBool::new(false),
+            notified: AtomicBool::new(false),
         }
     }
 
@@ -69,8 +72,16 @@ impl ClosableCallback {
             .filter(|_| !self.closed.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn close(&self) -> Option<&Arc<dyn TransportPeerEventHandler>> {
+    /// Stops handing out the callback.
+    pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
+    }
+
+    /// The callback to notify of the closure, to the first caller only.
+    pub(crate) fn take_for_closed(&self) -> Option<&Arc<dyn TransportPeerEventHandler>> {
+        if self.notified.swap(true, Ordering::AcqRel) {
+            return None;
+        }
         self.callback.get()
     }
 }
@@ -165,7 +176,7 @@ impl TransportUnicastUniversal {
         // to avoid concurrent new_transport and closing/closed notifications
         let mut status_guard = self.get_status().await;
         *status_guard = TransportStatus::Closed;
-        let callback = self.callback.close();
+        self.callback.close();
 
         // Close all the links
         let mut links = zwrite!(self.links).take();
@@ -173,8 +184,11 @@ impl TransportUnicastUniversal {
             let _ = l.close().await;
         }
 
-        // Notify the callback that we have closed the transport
-        if let Some(cb) = callback {
+        // Notify the callback that we have closed the transport, once over all the deletions of
+        // this transport: a later deletion (a late removal of the last link, a failed push, a
+        // received close) must not close the routing face again, which removes the router
+        // adjacency of a newer transport with the same peer.
+        if let Some(cb) = self.callback.take_for_closed() {
             cb.closed();
         }
         // Delete the transport on the manager - this should be the last step to ensure that no new transport to the same peer can be added while we are closing this transport.
