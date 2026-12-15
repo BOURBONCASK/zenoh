@@ -742,6 +742,8 @@ impl Primitives for Face {
                     &mut |p, m| declares.push((p.clone(), m)),
                 );
                 drop(ctrl_lock);
+                #[cfg(test)]
+                propagation_hold::hold(m.wire_expr.suffix.as_ref());
                 for (p, m) in declares {
                     m.with_mut(|m| p.send_declare(m));
                 }
@@ -1141,5 +1143,45 @@ mod tests {
         let id = ids.allocate(|_| false);
 
         assert_eq!(id, Some(1));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod propagation_hold {
+    //! Test-only: holds the propagation of the next queryable declaration of a given key.
+    use std::sync::{Condvar, Mutex};
+
+    /// (armed key, open, number held)
+    static HOLD: Mutex<(Option<String>, bool, usize)> = Mutex::new((None, false, 0));
+    static CV: Condvar = Condvar::new();
+
+    pub(crate) fn arm(key: &str) {
+        *HOLD.lock().unwrap() = (Some(key.to_string()), false, 0);
+    }
+    pub(crate) fn waiting() -> usize {
+        HOLD.lock().unwrap().2
+    }
+    pub(crate) fn open() {
+        HOLD.lock().unwrap().1 = true;
+        CV.notify_all();
+    }
+    pub(crate) fn hold(suffix: &str) {
+        let wait = || {
+            let mut g = HOLD.lock().unwrap();
+            if g.0.as_deref() != Some(suffix) || g.1 {
+                return;
+            }
+            g.0 = None;
+            g.2 += 1;
+            while !g.1 {
+                g = CV.wait(g).unwrap();
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(wait)
+            }
+            _ => wait(),
+        }
     }
 }

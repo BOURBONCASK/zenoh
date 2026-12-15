@@ -230,6 +230,7 @@ fn face_qabls_on_key(rt: &Runtime) -> Vec<(String, bool)> {
 /// 3. A independently closes the whole transport (`close`), which finds the empty list, notifies
 ///    the closure to routing and unregisters; it is joined;
 /// 4. the reader is released; the removal is joined.
+///
 /// Checks after convergence, and continuously from the release: no queryable on KEY on A (no
 /// face context, live or retired) and none on B.
 async fn run_overlap(za: &str, zb: &str, zc: &str) {
@@ -407,4 +408,146 @@ async fn control_late_ingress_over_tcp_leaves_no_queryable() {
 async fn late_literal_ingress_over_quic_streams_leaves_no_queryable() {
     crate::init_log_from_env_or("error");
     run(true, true, "1a03", "1b03", "1c03").await;
+}
+
+const KEY2: &str = "late/propagation/k";
+
+fn queryable_on(rt: &Runtime, key: &str) -> Option<String> {
+    let tables = zread!(rt.state.router.tables.tables);
+    let found = tables
+        .sourced_queryables()
+        .into_iter()
+        .find(|(res, _)| res.expr() == key)
+        .map(|(_, src)| format!("{src:?}"));
+    found
+}
+
+/// The close of a face overtakes the propagation of a declaration that the face made just before:
+/// C is on QUIC (its readers are not awaited by the link close without a drain). A registers C's
+/// queryable declaration (full key) and is held after it released the control
+/// lock, before it sends the declaration on: to client D, which has an interest in the key (a
+/// querier with a matching listener). A router neighbour (B) is sent the declaration under the
+/// control lock, not after it. A closes its transport to C meanwhile (C's session is closed too),
+/// then the propagation is released. Checks, after convergence: neither A nor B holds a queryable
+/// on the key, and D's querier matches none.
+async fn run_propagation(za: &str, zb: &str, zc: &str) {
+    use crate::net::routing::dispatcher::face::propagation_hold;
+    let mut ca = config("router", za);
+    ca.insert_json5(
+        "listen/endpoints",
+        r#"["quic/127.0.0.1:0", "tcp/127.0.0.1:0"]"#,
+    )
+    .unwrap();
+    let a = ztimeout!(crate::open(ca)).unwrap();
+    let a_rt = static_runtime(&a);
+    let a_zid: ZenohIdProto = za.parse().unwrap();
+    let c_zid: ZenohIdProto = zc.parse().unwrap();
+    let locators = a_rt.get_locators();
+    let loc = |p: &str| {
+        locators
+            .iter()
+            .find(|l| l.protocol().as_str() == p)
+            .unwrap()
+            .to_string()
+    };
+    let mut cb = config("router", zb);
+    cb.insert_json5("connect/endpoints", &format!(r#"["{}"]"#, loc("tcp")))
+        .unwrap();
+    let b = ztimeout!(crate::open(cb)).unwrap();
+    let b_rt = static_runtime(&b);
+    let mut cc = config("client", zc);
+    cc.insert_json5(
+        "connect/retry",
+        r#"{ period_init_ms: 30000, period_max_ms: 30000, period_increase_factor: 1 }"#,
+    )
+    .unwrap();
+    cc.insert_json5("connect/endpoints", &format!(r#"["{}"]"#, loc("quic")))
+        .unwrap();
+    let c = ztimeout!(crate::open(cc)).unwrap();
+    // D: a client on A over TCP with a querier on KEY2 and a matching listener, i.e. an interest in
+    // the queryables on KEY2; A sends D its declarations after releasing the control lock
+    let mut cd = config("client", &format!("{}d", &zc[..zc.len() - 1]));
+    cd.insert_json5("connect/endpoints", &format!(r#"["{}"]"#, loc("tcp")))
+        .unwrap();
+    let d = ztimeout!(crate::open(cd)).unwrap();
+    let querier = ztimeout!(d.declare_querier(KEY2)).unwrap();
+    let _matching = ztimeout!(querier.matching_listener()).unwrap();
+    let m = a_rt.manager().clone();
+    wait_for("A has C", || {
+        let m = m.clone();
+        async move { m.get_transport_unicast(&c_zid).await.is_some() }
+    })
+    .await;
+    let t = m.get_transport_unicast(&c_zid).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(queryable_on(&a_rt, KEY2).is_none() && queryable_on(&b_rt, KEY2).is_none());
+
+    // 1. C's declaration is registered on A; its propagation to B is held
+    propagation_hold::arm(KEY2);
+    {
+        use zenoh_protocol::network::{
+            declare::queryable::ext::QueryableInfoType, ext, Declare, DeclareBody,
+            DeclareQueryable, NetworkBody, NetworkMessage,
+        };
+        let c_rt = static_runtime(&c);
+        let to_a = ztimeout!(c_rt.manager().get_transport_unicast(&a_zid)).unwrap();
+        let mut msg: NetworkMessage = NetworkBody::Declare(Declare {
+            interest_id: None,
+            ext_qos: ext::QoSType::DECLARE,
+            ext_tstamp: None,
+            ext_nodeid: ext::NodeIdType::DEFAULT,
+            body: DeclareBody::DeclareQueryable(DeclareQueryable {
+                id: 98,
+                wire_expr: KEY2.into(),
+                ext_info: QueryableInfoType::DEFAULT,
+            }),
+        })
+        .into();
+        to_a.schedule(msg.as_mut()).unwrap();
+    }
+    wait_for("the propagation is held", || {
+        let w = propagation_hold::waiting();
+        async move { w == 1 }
+    })
+    .await;
+    let registered_on_a = queryable_on(&a_rt, KEY2).is_some();
+
+    // 2. A closes its transport to C; C is closed
+    let closing = tokio::spawn(async move { t.close().await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !closing.is_finished() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(SLEEP).await;
+    }
+    let closed_before_release = closing.is_finished();
+    let on_b_before = queryable_on(&b_rt, KEY2);
+    let d_before = ztimeout!(querier.matching_status()).unwrap().matching();
+
+    // 3. the propagation goes on
+    propagation_hold::open();
+    ztimeout!(closing).unwrap().unwrap();
+    ztimeout!(c.close()).unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let on_a = queryable_on(&a_rt, KEY2);
+    let on_b = queryable_on(&b_rt, KEY2);
+    let d_matching = ztimeout!(querier.matching_status()).unwrap().matching();
+    println!(
+        "LATE-PROPAGATION RESULT: registered on A while held={registered_on_a} \
+         close returned before release={closed_before_release} B before release={on_b_before:?} \
+         D matching before release={d_before} | \
+         end: A holds KEY2={on_a:?} B holds KEY2={on_b:?} D matching={d_matching}"
+    );
+    assert!(
+        on_a.is_none() && on_b.is_none() && !d_matching,
+        "a queryable of a closed face remains: A {on_a:?}, B {on_b:?}, D matching {d_matching}"
+    );
+    drop(querier);
+    ztimeout!(d.close()).unwrap();
+    ztimeout!(b.close()).unwrap();
+    ztimeout!(a.close()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_propagation_after_the_close_leaves_no_queryable() {
+    crate::init_log_from_env_or("error");
+    run_propagation("1a05", "1b05", "1c05").await;
 }
