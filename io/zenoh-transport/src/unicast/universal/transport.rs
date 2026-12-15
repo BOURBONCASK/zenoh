@@ -222,6 +222,8 @@ impl TransportUnicastUniversal {
         let (close_stl_res, close_asl_res) = tokio::join!(stl.close(), close_asl);
 
         if is_last {
+            #[cfg(feature = "test")]
+            crate::unicast::test_helpers::last_link_gate(&self.manager.config.zid).await;
             self.delete().await?;
         }
         close_stl_res.and(close_asl_res)

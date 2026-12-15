@@ -209,3 +209,61 @@ pub fn make_basic_transport_manager_builder(
         false => config,
     }
 }
+
+/// The removals of a last link that tests hold back, by the Zenoh ID of the node that removes.
+static LAST_LINK_GATES: std::sync::Mutex<
+    Vec<(
+        zenoh_protocol::core::ZenohIdProto,
+        std::sync::Arc<tokio::sync::Semaphore>,
+    )>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// Holds back the removal of the last link of a unicast transport of a node, see
+/// [`gate_last_link_removals`].
+pub struct LastLinkGate {
+    gate: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl LastLinkGate {
+    /// The number of removals that are waiting at the gate.
+    pub fn waiting(&self) -> usize {
+        std::sync::Arc::strong_count(&self.gate) - 2
+    }
+
+    /// Lets the removals that wait, and the later ones, go on.
+    pub fn open(&self) {
+        LAST_LINK_GATES
+            .lock()
+            .unwrap()
+            .retain(|(_, gate)| !std::sync::Arc::ptr_eq(gate, &self.gate));
+        self.gate.close();
+    }
+}
+
+impl Drop for LastLinkGate {
+    fn drop(&mut self) {
+        self.open();
+    }
+}
+
+/// From now on and until the returned gate is opened or dropped, the removal of the last link of
+/// a universal transport of the node `zid` stops after the link is out of the transport, its
+/// handler told and the link closed, and before the removal deletes the transport.
+pub fn gate_last_link_removals(zid: zenoh_protocol::core::ZenohIdProto) -> LastLinkGate {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    LAST_LINK_GATES.lock().unwrap().push((zid, gate.clone()));
+    LastLinkGate { gate }
+}
+
+/// Waits at the last-link gate of the node `zid`, if tests have closed one.
+pub(crate) async fn last_link_gate(zid: &zenoh_protocol::core::ZenohIdProto) {
+    let gate = LAST_LINK_GATES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(gated, _)| gated == zid)
+        .map(|(_, gate)| gate.clone());
+    if let Some(gate) = gate {
+        let _ = gate.acquire().await;
+    }
+}
