@@ -627,6 +627,7 @@ async fn a_late_deletion_leaves_the_next_transport_registered_low_latency() {
 /// transport, and a second link of the same peer waits for that lock to be added to the
 /// transport. The second link must be refused: the transport is closed as soon as the
 /// initialisation is dropped.
+#[cfg(feature = "transport_multilink")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_that_waits_for_a_cancelled_initialisation_is_refused() {
     zenoh_util::init_log_from_env_or("error");
