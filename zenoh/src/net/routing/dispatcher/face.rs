@@ -645,9 +645,12 @@ impl Face {
                 return;
             };
 
-            // NOTE(regions): this block differs from `with_mapped_expr` in that (1) is doesn't
-            // check `Resource::ctx` and (2) doesn't unconditionally make unknown resources.
-            if let Some(res) = Resource::get_resource(&prefix, &expr.suffix) {
+            // NOTE(regions): this block differs from `with_mapped_expr` in that it doesn't
+            // unconditionally make unknown resources. A node without context is only an
+            // intermediate chunk of a longer key: it holds no entity and is treated as unknown.
+            if let Some(res) =
+                Resource::get_resource(&prefix, &expr.suffix).filter(|r| r.ctx.is_some())
+            {
                 drop(rtables);
                 (Some(res), self.tables.tables.write().unwrap())
             } else if make_if_unknown {

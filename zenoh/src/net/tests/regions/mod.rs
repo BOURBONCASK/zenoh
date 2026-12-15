@@ -36,6 +36,7 @@ mod leaf_snapshot_echo;
 mod nodeidx_reuse;
 mod oam;
 mod owner_loss;
+mod prefix_withdrawal;
 
 use std::{
     any::Any,
