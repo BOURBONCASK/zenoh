@@ -424,18 +424,18 @@ async fn rx_task(
         .await;
     }
 
-    cancellation_token
-        .run_until_cancelled(rx_task_non_uring(
-            link,
-            transport.clone(),
-            lease,
-            rx_buffer_size,
-            cancellation_token.clone(),
-            #[cfg(feature = "stats")]
-            stats,
-        ))
-        .await
-        .unwrap_or(Ok(()))
+    // Not wrapped in `run_until_cancelled`: the task handles cancellation itself, so that it ends
+    // only after every reader it started has ended.
+    rx_task_non_uring(
+        link,
+        transport.clone(),
+        lease,
+        rx_buffer_size,
+        cancellation_token,
+        #[cfg(feature = "stats")]
+        stats,
+    )
+    .await
 }
 
 async fn rx_task_non_uring(
@@ -457,42 +457,61 @@ async fn rx_task_non_uring(
 
     let lease_tracker = TimeoutTracker::new(lease);
     if link.link.supports_priorities() {
-        let (res, _, _) = select_all((Priority::MAX as u8..=Priority::MIN as u8).map(|prio| {
-            let mut link = link.clone();
-            let transport = transport.clone();
-            let cancellation_token = cancellation_token.clone();
-            let lease_tracker = lease_tracker.clone();
-            #[cfg(feature = "stats")]
-            let stats = stats.clone();
-            let pool = pool.clone();
-            zenoh_runtime::ZRuntime::RX.spawn(async move {
-                cancellation_token
-                    .run_until_cancelled(read_loop(
-                        Some(Priority::try_from(prio).unwrap()),
-                        &mut link,
-                        transport,
-                        lease_tracker,
-                        #[cfg(feature = "stats")]
-                        stats,
-                        &pool,
-                    ))
-                    .await
+        // One reader per priority. A reader that ends normally leaves the others reading; the first
+        // error stops them all (the link is then deleted); the link's cancellation stops them all.
+        // This task ends only when every reader has ended: a reader that has taken the callback
+        // for a frame must not dispatch it after the link close, and so the transport's closure,
+        // has completed.
+        use futures::StreamExt;
+        let readers_token = cancellation_token.child_token();
+        let mut readers: futures::stream::FuturesUnordered<_> = (Priority::MAX as u8
+            ..=Priority::MIN as u8)
+            .map(|prio| {
+                let mut link = link.clone();
+                let transport = transport.clone();
+                let cancellation_token = readers_token.clone();
+                let lease_tracker = lease_tracker.clone();
+                #[cfg(feature = "stats")]
+                let stats = stats.clone();
+                let pool = pool.clone();
+                zenoh_runtime::ZRuntime::RX.spawn(async move {
+                    cancellation_token
+                        .run_until_cancelled(read_loop(
+                            Some(Priority::try_from(prio).unwrap()),
+                            &mut link,
+                            transport,
+                            lease_tracker,
+                            #[cfg(feature = "stats")]
+                            stats,
+                            &pool,
+                        ))
+                        .await
+                })
             })
-        }))
-        .await;
-        res.unwrap().transpose()?;
-        Ok(())
+            .collect();
+        let mut res = Ok(());
+        while let Some(reader) = readers.next().await {
+            if let Some(Err(e)) = reader.unwrap() {
+                if res.is_ok() {
+                    res = Err(e);
+                    readers_token.cancel();
+                }
+            }
+        }
+        res
     } else {
-        read_loop(
-            None,
-            link,
-            transport,
-            lease_tracker,
-            #[cfg(feature = "stats")]
-            stats,
-            &pool,
-        )
-        .await
+        cancellation_token
+            .run_until_cancelled(read_loop(
+                None,
+                link,
+                transport,
+                lease_tracker,
+                #[cfg(feature = "stats")]
+                stats,
+                &pool,
+            ))
+            .await
+            .unwrap_or(Ok(()))
     }
 }
 
