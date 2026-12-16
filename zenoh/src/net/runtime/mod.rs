@@ -1200,7 +1200,8 @@ impl TransportPeerEventHandler for RuntimeSession {
     fn handle_message(&self, msg: NetworkMessageMut) -> ZResult<()> {
         // The transport may still call this after the face was closed (see `SessionGate`): such
         // a message is dropped. A message that is being routed is routed to its end, with what
-        // it sends to the other faces, before the face is closed.
+        // it sends to the other faces, before the face is closed. Code that this routing calls
+        // inline (local callbacks, plugins) must not wait for this transport's close: it waits here.
         let Some(_routing) = self.gate.enter() else {
             tracing::debug!(
                 "Message of {} dropped: its face is closed",
