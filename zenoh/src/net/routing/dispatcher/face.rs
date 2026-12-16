@@ -697,6 +697,8 @@ impl Primitives for Face {
     }
 
     fn send_declare(&self, msg: &mut zenoh_protocol::network::Declare) {
+        #[cfg(test)]
+        propagation_hold::record(&self.tables, &msg.body);
         let ctrl_lock = zlock!(self.tables.ctrl_lock);
         match &mut msg.body {
             zenoh_protocol::network::DeclareBody::DeclareKeyExpr(m) => {
@@ -742,6 +744,8 @@ impl Primitives for Face {
                     &mut |p, m| declares.push((p.clone(), m)),
                 );
                 drop(ctrl_lock);
+                #[cfg(test)]
+                propagation_hold::hold(m.wire_expr.suffix.as_ref());
                 for (p, m) in declares {
                     m.with_mut(|m| p.send_declare(m));
                 }
@@ -1141,5 +1145,73 @@ mod tests {
         let id = ids.allocate(|_| false);
 
         assert_eq!(id, Some(1));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod propagation_hold {
+    //! Test-only: holds the propagation of the next queryable declaration of a given key.
+    use std::sync::{Condvar, Mutex};
+
+    /// (armed key, open, number held)
+    static HOLD: Mutex<(Option<String>, bool, usize)> = Mutex::new((None, false, 0));
+    static CV: Condvar = Condvar::new();
+    /// (runtime whose received queryable declarations are recorded, the records in order)
+    static RECORD: Mutex<(Option<String>, Vec<String>)> = Mutex::new((None, Vec::new()));
+
+    /// Records, in order, the queryable declarations (`+id`) and withdrawals (`-id`) that the
+    /// routing of the runtime `zid` receives from now on.
+    pub(crate) fn record_for(zid: &str) {
+        *RECORD.lock().unwrap() = (Some(zid.to_string()), vec![]);
+    }
+    pub(crate) fn recorded() -> Vec<String> {
+        RECORD.lock().unwrap().1.clone()
+    }
+    pub(crate) fn record(
+        tables: &crate::net::routing::dispatcher::tables::TablesLock,
+        body: &zenoh_protocol::network::DeclareBody,
+    ) {
+        use zenoh_protocol::network::DeclareBody;
+        let event = match body {
+            DeclareBody::DeclareQueryable(m) => format!("+{}", m.id),
+            DeclareBody::UndeclareQueryable(m) => format!("-{}", m.id),
+            _ => return,
+        };
+        let Some(zid) = RECORD.lock().unwrap().0.clone() else {
+            return;
+        };
+        if zenoh_core::zread!(tables.tables).data.zid.to_string() == zid {
+            RECORD.lock().unwrap().1.push(event);
+        }
+    }
+
+    pub(crate) fn arm(key: &str) {
+        *HOLD.lock().unwrap() = (Some(key.to_string()), false, 0);
+    }
+    pub(crate) fn waiting() -> usize {
+        HOLD.lock().unwrap().2
+    }
+    pub(crate) fn open() {
+        HOLD.lock().unwrap().1 = true;
+        CV.notify_all();
+    }
+    pub(crate) fn hold(suffix: &str) {
+        let wait = || {
+            let mut g = HOLD.lock().unwrap();
+            if g.0.as_deref() != Some(suffix) || g.1 {
+                return;
+            }
+            g.0 = None;
+            g.2 += 1;
+            while !g.1 {
+                g = CV.wait(g).unwrap();
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(wait)
+            }
+            _ => wait(),
+        }
     }
 }

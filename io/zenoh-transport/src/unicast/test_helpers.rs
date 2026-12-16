@@ -209,3 +209,111 @@ pub fn make_basic_transport_manager_builder(
         false => config,
     }
 }
+
+/// State of the declaration gate of one node: the next `DeclareQueryable` that a transport of
+/// that node dispatches waits (blocking its reader thread) until the gate opens.
+struct DeclareGateState {
+    armed: bool,
+    open: bool,
+    waiting: usize,
+}
+
+type DeclareGateCell = std::sync::Arc<(std::sync::Mutex<DeclareGateState>, std::sync::Condvar)>;
+
+static DECLARE_GATES: std::sync::Mutex<Vec<(ZenohIdProto, DeclareGateCell)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Holds the next queryable declaration that the transports of a node dispatch, see
+/// [`gate_next_declare_queryable`].
+pub struct DeclareGate {
+    zid: ZenohIdProto,
+    cell: DeclareGateCell,
+}
+
+impl DeclareGate {
+    /// The number of readers held at the gate (0 or 1).
+    pub fn waiting(&self) -> usize {
+        self.cell.0.lock().unwrap().waiting
+    }
+
+    /// Lets the held reader go on, and every later declaration.
+    pub fn open(&self) {
+        let (m, cv) = &*self.cell;
+        m.lock().unwrap().open = true;
+        cv.notify_all();
+    }
+}
+
+impl Drop for DeclareGate {
+    fn drop(&mut self) {
+        self.open();
+        DECLARE_GATES
+            .lock()
+            .unwrap()
+            .retain(|(z, c)| !(z == &self.zid && std::sync::Arc::ptr_eq(c, &self.cell)));
+    }
+}
+
+/// The next `DeclareQueryable` that a unicast transport of node `zid` dispatches to its
+/// callback waits, after the callback was taken for its frame, until the gate opens.
+pub fn gate_next_declare_queryable(zid: ZenohIdProto) -> DeclareGate {
+    let cell: DeclareGateCell = std::sync::Arc::new((
+        std::sync::Mutex::new(DeclareGateState {
+            armed: true,
+            open: false,
+            waiting: 0,
+        }),
+        std::sync::Condvar::new(),
+    ));
+    DECLARE_GATES.lock().unwrap().push((zid, cell.clone()));
+    DeclareGate { zid, cell }
+}
+
+pub(crate) fn declare_gate(
+    zid: &ZenohIdProto,
+    msg: &zenoh_protocol::network::NetworkMessageMut<'_>,
+) {
+    use zenoh_protocol::network::{DeclareBody, NetworkBodyMut};
+    let NetworkBodyMut::Declare(d) = &msg.body else {
+        return;
+    };
+    if !matches!(d.body, DeclareBody::DeclareQueryable(_)) {
+        return;
+    }
+    let cell = {
+        let gates = DECLARE_GATES.lock().unwrap();
+        match gates.iter().find(|(z, _)| z == zid) {
+            Some((_, c)) => c.clone(),
+            None => return,
+        }
+    };
+    let (m, cv) = &*cell;
+    let mut g = m.lock().unwrap();
+    if !g.armed || g.open {
+        return;
+    }
+    g.armed = false;
+    if let DeclareBody::DeclareQueryable(q) = &d.body {
+        println!(
+            "DECLARE-GATE held: scope={} mapping={:?} suffix={:?}",
+            q.wire_expr.scope, q.wire_expr.mapping, q.wire_expr.suffix
+        );
+    }
+    g.waiting += 1;
+    drop(g);
+    // Wait as a blocking section of the runtime, so that the other tasks of this worker (the
+    // runtime is shared by every transport of the process) go on meanwhile.
+    let wait = || {
+        let mut g = m.lock().unwrap();
+        while !g.open {
+            g = cv.wait(g).unwrap();
+        }
+        g.waiting -= 1;
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(wait)
+        }
+        _ => wait(),
+    }
+}

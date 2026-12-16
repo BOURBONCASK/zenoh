@@ -20,6 +20,7 @@
 mod adminspace;
 pub mod orchestrator;
 mod region;
+mod session_gate;
 
 #[cfg(all(feature = "unstable", feature = "shared-memory"))]
 use std::future::IntoFuture;
@@ -1143,6 +1144,7 @@ impl TransportEventHandler for RuntimeTransportEventHandler {
                 Ok(Arc::new(RuntimeSession {
                     runtime: runtime.clone(),
                     endpoints: std::sync::RwLock::new(HashSet::new()),
+                    gate: session_gate::SessionGate::default(),
                     main_handler: runtime
                         .state
                         .router
@@ -1188,12 +1190,25 @@ impl TransportEventHandler for RuntimeTransportEventHandler {
 pub(super) struct RuntimeSession {
     pub(super) runtime: Runtime,
     pub(super) endpoints: std::sync::RwLock<HashSet<EndPoint>>,
+    /// Orders the routing of this session's messages with the closing of its face.
+    gate: session_gate::SessionGate,
     pub(super) main_handler: Arc<DeMux>,
     pub(super) slave_handlers: Vec<Arc<dyn TransportPeerEventHandler>>,
 }
 
 impl TransportPeerEventHandler for RuntimeSession {
     fn handle_message(&self, msg: NetworkMessageMut) -> ZResult<()> {
+        // The transport may still call this after the face was closed (see `SessionGate`): such
+        // a message is dropped. A message that is being routed is routed to its end, with what
+        // it sends to the other faces, before the face is closed. Code that this routing calls
+        // inline (local callbacks, plugins) must not wait for this transport's close: it waits here.
+        let Some(_routing) = self.gate.enter() else {
+            tracing::debug!(
+                "Message of {} dropped: its face is closed",
+                self.main_handler.face.state.zid
+            );
+            return Ok(());
+        };
         self.main_handler.handle_message(msg)
     }
 
@@ -1216,7 +1231,7 @@ impl TransportPeerEventHandler for RuntimeSession {
 
     fn closed(&self) {
         let _span = self.runtime.state.span.enter();
-        self.main_handler.closed();
+        self.gate.close(|| self.main_handler.closed());
         Runtime::closed_session(self);
         for handler in &self.slave_handlers {
             handler.closed();
@@ -1371,3 +1386,10 @@ impl From<DynamicRuntime> for GenericRuntime {
         }
     }
 }
+#[cfg(all(
+    test,
+    feature = "test",
+    feature = "transport_quic",
+    feature = "transport_tcp"
+))]
+mod late_ingress_tests;
