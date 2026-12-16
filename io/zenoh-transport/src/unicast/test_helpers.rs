@@ -48,6 +48,7 @@ pub struct MockTransportUnicastInner {
     zid: ZenohIdProto,
     whatami: WhatAmI,
     on_schedule: Arc<dyn Fn(NetworkMessage) + Send + Sync>,
+    priority_streams: bool,
 }
 
 impl fmt::Debug for MockTransportUnicastInner {
@@ -84,8 +85,19 @@ impl TransportUnicastTrait for MockTransportUnicastInner {
         vec![]
     }
 
+    fn has_one_ordered_stream(&self) -> bool {
+        !self.priority_streams
+    }
+
     fn get_auth_ids(&self) -> TransportAuthId {
-        unimplemented!("MockTransportUnicastInner::get_auth_ids")
+        // the protocol of the mock link: QUIC if it carries each priority on its own stream
+        let mut ids = TransportAuthId::new(self.zid);
+        ids.push_link_auth_id(if self.priority_streams {
+            zenoh_link::LinkAuthId::Quic(None)
+        } else {
+            zenoh_link::LinkAuthId::Tcp
+        });
+        ids
     }
 
     #[cfg(feature = "shared-memory")]
@@ -170,10 +182,21 @@ pub fn mock_transport_unicast(
     whatami: WhatAmI,
     on_schedule: Arc<dyn Fn(NetworkMessage) + Send + Sync>,
 ) -> (TransportUnicast, Arc<MockTransportUnicastInner>) {
+    mock_transport_unicast_with(zid, whatami, false, on_schedule)
+}
+
+/// A mock transport whose link carries each priority on its own stream if `priority_streams`.
+pub fn mock_transport_unicast_with(
+    zid: ZenohIdProto,
+    whatami: WhatAmI,
+    priority_streams: bool,
+    on_schedule: Arc<dyn Fn(NetworkMessage) + Send + Sync>,
+) -> (TransportUnicast, Arc<MockTransportUnicastInner>) {
     let inner = Arc::new(MockTransportUnicastInner {
         zid,
         whatami,
         on_schedule,
+        priority_streams,
     });
     let erased: Arc<dyn TransportUnicastTrait> = inner.clone();
     let transport = TransportUnicast::from(&erased);
@@ -313,5 +336,155 @@ pub(crate) async fn unregistration_gate(zid: &ZenohIdProto) {
         if let Ok(permit) = state.permits.acquire().await {
             permit.forget();
         }
+    }
+}
+
+/// The deletions that tests hold back, by the Zenoh ID of the node that deletes.
+static DELETION_GATES: std::sync::Mutex<Vec<(ZenohIdProto, Arc<tokio::sync::Semaphore>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Holds back the deletion of the unicast transports of a node, see [`gate_deletions`].
+pub struct DeletionGate {
+    zid: ZenohIdProto,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+impl DeletionGate {
+    /// The number of deletions that are waiting at the gate.
+    pub fn waiting(&self) -> usize {
+        // each deletion that waits holds a clone, the registry holds one and `self` another
+        Arc::strong_count(&self.gate) - 2
+    }
+
+    /// Lets the deletions that wait, and the later ones, go on.
+    pub fn open(&self) {
+        DELETION_GATES
+            .lock()
+            .unwrap()
+            .retain(|(_, gate)| !Arc::ptr_eq(gate, &self.gate));
+        self.gate.close();
+    }
+}
+
+impl Drop for DeletionGate {
+    fn drop(&mut self) {
+        tracing::trace!("Deletions of the transports of {} go on", self.zid);
+        self.open();
+    }
+}
+
+/// From now on and until the returned gate is opened or dropped, the deletion of a unicast
+/// transport of the node `zid` stops after it has marked the transport closed and told its
+/// handler that it is closing, and before it closes the links and the tasks of the transport:
+/// a clean-up that takes as long as the test wants.
+pub fn gate_deletions(zid: ZenohIdProto) -> DeletionGate {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    DELETION_GATES.lock().unwrap().push((zid, gate.clone()));
+    DeletionGate { zid, gate }
+}
+
+/// Waits at the gate of the node `zid`, if tests have closed one.
+pub(crate) async fn deletion_gate(zid: &ZenohIdProto) {
+    let gate = DELETION_GATES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(gated, _)| gated == zid)
+        .map(|(_, gate)| gate.clone());
+    if let Some(gate) = gate {
+        // no permit is ever added: this returns when the gate is closed, which opens it
+        let _ = gate.acquire().await;
+    }
+}
+
+/// The pushes that tests make fail: (node, remote).
+static FAILING_PUSHES: std::sync::Mutex<Vec<(ZenohIdProto, ZenohIdProto)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Makes the pushes of a node to a remote fail, see [`fail_pushes`].
+pub struct FailingPushes(ZenohIdProto, ZenohIdProto);
+
+impl Drop for FailingPushes {
+    fn drop(&mut self) {
+        FAILING_PUSHES
+            .lock()
+            .unwrap()
+            .retain(|(zid, remote)| (zid, remote) != (&self.0, &self.1));
+    }
+}
+
+/// From now on and until the returned value is dropped, the node `zid` takes each network message
+/// it sends to `remote` over a universal transport as one it could not enqueue, as when the
+/// queue towards a remote that no longer reads stays full. The first such message that cannot
+/// be dropped makes the node delete that transport, which is the deletion that does not go
+/// through the removal of its links.
+pub fn fail_pushes(zid: ZenohIdProto, remote: ZenohIdProto) -> FailingPushes {
+    FAILING_PUSHES.lock().unwrap().push((zid, remote));
+    FailingPushes(zid, remote)
+}
+
+pub(crate) fn push_fails(zid: &ZenohIdProto, remote: &ZenohIdProto) -> bool {
+    FAILING_PUSHES
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(z, r)| z == zid && r == remote)
+}
+
+/// The removals of a last link that tests hold back, by the Zenoh ID of the node that removes.
+static LAST_LINK_GATES: std::sync::Mutex<
+    Vec<(
+        zenoh_protocol::core::ZenohIdProto,
+        std::sync::Arc<tokio::sync::Semaphore>,
+    )>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// Holds back the removal of the last link of a unicast transport of a node, see
+/// [`gate_last_link_removals`].
+pub struct LastLinkGate {
+    gate: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl LastLinkGate {
+    /// The number of removals that are waiting at the gate.
+    pub fn waiting(&self) -> usize {
+        std::sync::Arc::strong_count(&self.gate) - 2
+    }
+
+    /// Lets the removals that wait, and the later ones, go on.
+    pub fn open(&self) {
+        LAST_LINK_GATES
+            .lock()
+            .unwrap()
+            .retain(|(_, gate)| !std::sync::Arc::ptr_eq(gate, &self.gate));
+        self.gate.close();
+    }
+}
+
+impl Drop for LastLinkGate {
+    fn drop(&mut self) {
+        self.open();
+    }
+}
+
+/// From now on and until the returned gate is opened or dropped, the removal of the last link of
+/// a universal transport of the node `zid` stops after the link is out of the transport, its
+/// handler told and the link closed, and before the removal deletes the transport.
+pub fn gate_last_link_removals(zid: zenoh_protocol::core::ZenohIdProto) -> LastLinkGate {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    LAST_LINK_GATES.lock().unwrap().push((zid, gate.clone()));
+    LastLinkGate { gate }
+}
+
+/// Waits at the last-link gate of the node `zid`, if tests have closed one.
+pub(crate) async fn last_link_gate(zid: &zenoh_protocol::core::ZenohIdProto) {
+    let gate = LAST_LINK_GATES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(gated, _)| gated == zid)
+        .map(|(_, gate)| gate.clone());
+    if let Some(gate) = gate {
+        let _ = gate.acquire().await;
     }
 }

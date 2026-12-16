@@ -16,6 +16,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::DerefMut,
     str::FromStr,
+    sync::Arc,
     time::Duration,
 };
 
@@ -44,6 +45,7 @@ use zenoh_protocol::{
     scouting::{HelloProto, Scout, ScoutingBody, ScoutingMessage},
 };
 use zenoh_result::{bail, zerror, ZResult};
+use zenoh_transport::{unicast::TransportUnicast, TransportPeerEventHandler};
 
 use super::{Runtime, RuntimeSession};
 use crate::net::{common::AutoConnect, protocol::linkstate::LinkInfo};
@@ -494,22 +496,62 @@ impl Runtime {
             .manager()
             .open_transport_unicast(peer.clone())
             .await
-            .and_then(|transport| -> ZResult<_> {
-                let cb = transport
-                    .get_callback()?
-                    .ok_or_else(|| zerror!("Transport closed immediately"))?;
-                let session = cb
-                    .as_any()
-                    .downcast_ref::<super::RuntimeSession>()
-                    .ok_or_else(|| zerror!("Unexpected callback type"))?;
-                zwrite!(session.endpoints).insert(peer.clone());
-                Ok(())
-            });
+            .and_then(|transport| Self::register_dialled_endpoint(&transport, &peer));
 
         if let Err(e) = &result {
             tracing::warn!("Unable to connect to {}! {}", peer, e);
         }
         result
+    }
+
+    /// Registers `endpoint` in the session of `transport`, which a connector has just opened to
+    /// it. From then on the session owns the reconnection: once the transport closes,
+    /// [`Runtime::closed_session`] dials the endpoint again, and the connector stops. Fails if
+    /// the transport closed before the registration took effect: the connector then still owns
+    /// the reconnection and handles the failure like any failed open, by its own retry policy.
+    fn register_dialled_endpoint(transport: &TransportUnicast, endpoint: &EndPoint) -> ZResult<()> {
+        let cb = transport
+            .get_callback()?
+            .ok_or_else(|| zerror!("Transport closed immediately"))?;
+        let session = Self::session_of(&cb)?;
+        Self::insert_dialled_endpoint(session, endpoint);
+        Self::confirm_dialled_endpoint(transport, session, endpoint)
+    }
+
+    fn session_of(cb: &Arc<dyn TransportPeerEventHandler>) -> ZResult<&RuntimeSession> {
+        match cb.as_any().downcast_ref::<RuntimeSession>() {
+            Some(session) => Ok(session),
+            None => bail!("Unexpected callback type"),
+        }
+    }
+
+    /// The first step of [`Runtime::register_dialled_endpoint`].
+    fn insert_dialled_endpoint(session: &RuntimeSession, endpoint: &EndPoint) {
+        zwrite!(session.endpoints).insert(endpoint.clone());
+    }
+
+    /// The second step of [`Runtime::register_dialled_endpoint`]: decides who owns the
+    /// reconnection, the session of `transport` or the connector.
+    ///
+    /// The transport may have closed since its callback was taken, and its `closed_session` may
+    /// have read the endpoints of the session before the insert: it found none and dialled
+    /// nothing. A closing transport stops handing out its callback before its `closed_session`
+    /// takes the endpoints, and that take is ordered with the insert by the lock of the
+    /// endpoints. So if the transport still hands out its callback, `closed_session` has not
+    /// taken the endpoints yet and will find this one. Otherwise the connector takes the
+    /// endpoint back, unless `closed_session` already took it: whoever takes the endpoint out of
+    /// the session dials it again, exactly one of them.
+    fn confirm_dialled_endpoint(
+        transport: &TransportUnicast,
+        session: &RuntimeSession,
+        endpoint: &EndPoint,
+    ) -> ZResult<()> {
+        if !matches!(transport.get_callback(), Ok(Some(_)))
+            && zwrite!(session.endpoints).remove(endpoint)
+        {
+            bail!("Transport closed while its endpoint was being registered");
+        }
+        Ok(())
     }
 
     fn get_listen_retry_config(&self, endpoint: &EndPoint) -> zenoh_config::ConnectionRetryConf {
@@ -954,14 +996,7 @@ impl Runtime {
                     .await
                     .and_then(|transport| -> ZResult<_> {
                         let zid = transport.get_zid()?;
-                        let cb = transport
-                            .get_callback()?
-                            .ok_or_else(|| zerror!("Transport closed immediately"))?;
-                        let session = cb
-                            .as_any()
-                            .downcast_ref::<super::RuntimeSession>()
-                            .ok_or_else(|| zerror!("Unexpected callback type"))?;
-                        zwrite!(session.endpoints).insert(peer.clone());
+                        Self::register_dialled_endpoint(&transport, &peer)?;
                         Ok(zid)
                     });
 
@@ -1394,7 +1429,11 @@ impl Runtime {
             return;
         }
 
-        if zread!(session.endpoints).is_empty() {
+        // NOTE: the registered endpoints are taken out of the session, in every mode: whoever
+        // takes an endpoint dials it again, this function or the connector that registered it
+        // (see `confirm_dialled_endpoint`), never both.
+        let registered = std::mem::take(zwrite!(session.endpoints).deref_mut());
+        if registered.is_empty() {
             return;
         }
         let endpoints = session
@@ -1413,8 +1452,7 @@ impl Runtime {
         }
 
         if session.runtime.whatami() != WhatAmI::Client {
-            let endpoints = std::mem::take(zwrite!(session.endpoints).deref_mut());
-            peers.retain(|p| endpoints.contains(p));
+            peers.retain(|p| registered.contains(p));
         }
 
         if !peers.is_empty() {
@@ -1538,6 +1576,9 @@ impl Runtime {
             .collect()
     }
 }
+
+#[cfg(all(test, feature = "test", feature = "transport_tcp"))]
+mod registration_tests;
 
 #[cfg(test)]
 mod tests {
