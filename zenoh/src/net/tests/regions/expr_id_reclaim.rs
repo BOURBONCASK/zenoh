@@ -775,3 +775,153 @@ mod chain {
         assert_eq!(chain.delivered(), vec![vec![1], vec![2]]);
     }
 }
+
+fn has_queryable_on(h: &Harness, key: &str) -> bool {
+    h.gateway
+        .tables
+        .tables
+        .read()
+        .unwrap()
+        .sourced_queryables()
+        .keys()
+        .any(|r| r.expr() == key)
+}
+
+fn remote_id(face: &MockFace, key: &str) -> Option<ExprId> {
+    let _tables = zread!(face.face.tables.tables);
+    face.face
+        .state
+        .remote_mappings
+        .iter()
+        .find(|(_, res)| res.expr() == key)
+        .map(|(id, _)| *id)
+}
+
+/// The (scope, suffix, mapping) of every subscriber, queryable and token declared to `face`.
+fn declared_keys(face: &MockFace) -> Vec<(ExprId, String, Mapping)> {
+    let r = face.recorder();
+    r.subscribers()
+        .into_iter()
+        .map(|d| d.wire_expr)
+        .chain(r.queryables().into_iter().map(|d| d.wire_expr))
+        .chain(r.tokens().into_iter().map(|d| d.wire_expr))
+        .map(|w| (w.scope, w.suffix.to_string(), w.mapping))
+        .collect()
+}
+
+/// The peer declared `a/b` to us as its id 5 and we have no id for it: our declarations of `a/b`
+/// to that peer carry the full key. Not its id 5, which it may release while our declaration is
+/// in flight, and no new id of ours (no `DeclareKeyExpr`), which its mapping would pin.
+#[test]
+fn should_declare_with_the_full_key_a_key_only_the_peer_has_an_id_for() {
+    let (_peer, routers, session) = peer_with_router_faces(1);
+    let router = &routers[0];
+    router.declare_keyexpr(None, 5, "a/b");
+    router.recorder().clear();
+
+    session.declare_subscriber(None, 1, "a/b");
+    session.declare_queryable(None, 2, "a/b", QueryableInfoType::DEFAULT);
+    session.declare_token(None, 3, "a/b");
+
+    let full = (EMPTY_EXPR_ID, "a/b".to_string(), Mapping::Sender);
+    assert_eq!(
+        declared_keys(router),
+        vec![full.clone(), full.clone(), full]
+    );
+    assert_eq!(
+        router.recorder().keyexpr_mappings(),
+        Vec::<(ExprId, Option<String>)>::new()
+    );
+    assert_eq!(local_id(router, "a/b"), None);
+}
+
+/// We had our own id for `a/b` before the peer declared it too: we keep using our id.
+#[test]
+fn should_keep_our_own_id_when_the_peer_declares_the_key_after_us() {
+    let (_peer, routers, session) = peer_with_router_faces(1);
+    let router = &routers[0];
+    session.declare_subscriber(None, 1, "a/b");
+    let ours = local_id(router, "a/b").unwrap();
+    router.declare_keyexpr(None, 5, "a/b");
+    router.recorder().clear();
+
+    session.declare_queryable(None, 2, "a/b", QueryableInfoType::DEFAULT);
+
+    assert_eq!(
+        declared_keys(router),
+        vec![(ours, String::new(), Mapping::Sender)]
+    );
+}
+
+/// A holder move between two routers X and Y with the link up: X's session declares `k/a`
+/// (X maps it to Y), the holder moves to Y (Y declares `k/a` to X while it holds X's id), then
+/// both withdraw. Once the ids have aged, both ends have released every mapping of `k/a`:
+/// neither end's mapping may keep the other's id alive.
+#[test]
+fn should_release_both_ends_after_a_holder_move_and_both_withdrawals() {
+    use crate::net::tests::regions::Connection;
+    const KEY: &str = "k/a";
+    try_init_tracing_subscriber();
+    let router = || {
+        HarnessBuilder::new()
+            .mode(WhatAmI::Router)
+            .subregions([Region::Local])
+            .build()
+    };
+    let (x, y) = (router(), router());
+    let (xs, ys) = (x.new_session(), y.new_session());
+    let mut xy = Connection {
+        a: &x,
+        b: &y,
+        a2b: FaceDef::default().mode(WhatAmI::Router),
+        b2a: FaceDef::default().mode(WhatAmI::Router),
+    }
+    .establish();
+    xy.bi_fwd();
+
+    xs.declare_queryable(None, 1, KEY, QueryableInfoType::DEFAULT);
+    xy.bi_fwd();
+    assert!(local_id(&xy.a2b, KEY).is_some());
+    assert!(remote_id(&xy.b2a, KEY).is_some());
+    ys.declare_queryable(None, 1, KEY, QueryableInfoType::DEFAULT);
+    xy.bi_fwd();
+    xs.undeclare_queryable(1);
+    xy.bi_fwd();
+    ys.undeclare_queryable(1);
+    xy.bi_fwd();
+    for _ in 0..4 {
+        advance(&xy.a2b, EXPR_ID_MIN_AGE);
+        advance(&xy.b2a, EXPR_ID_MIN_AGE);
+        reclaim_all(&xy.a2b);
+        reclaim_all(&xy.b2a);
+        xy.bi_fwd();
+    }
+
+    assert_eq!(
+        (
+            local_id(&xy.a2b, KEY),
+            remote_id(&xy.a2b, KEY),
+            local_id(&xy.b2a, KEY),
+            remote_id(&xy.b2a, KEY)
+        ),
+        (None, None, None, None)
+    );
+}
+
+/// Documented limitation (receiver side, the reproducer of the per-router loss): a declaration
+/// addressed by an id we released while it was in flight is dropped. Our senders no longer
+/// address a peer by its id (see above); a peer running an older build still can.
+#[test]
+fn limitation_a_declaration_addressed_by_an_id_we_released_in_flight_is_dropped() {
+    let (peer, routers, session) = peer_with_router_faces(1);
+    let router = &routers[0];
+    map_then_release_holder(&session, "a/b");
+    let id = local_id(router, "a/b").unwrap();
+    advance(router, EXPR_ID_MIN_AGE);
+    reclaim_turn(router);
+    assert_eq!(undeclared_ids(router), vec![id]);
+
+    router.declare_queryable(None, 0, receiver(id), QueryableInfoType::DEFAULT);
+
+    assert!(!has_queryable_on(&peer, "a/b"));
+}
