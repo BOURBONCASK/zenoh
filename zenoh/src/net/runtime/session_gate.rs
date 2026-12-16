@@ -39,6 +39,9 @@ pub(crate) struct SessionGate {
     /// Whether the face was closed. Locked for reading while a message is routed, for writing
     /// while the face is being closed.
     closed: RwLock<bool>,
+    /// Messages refused because the face was closed (tests only).
+    #[cfg(test)]
+    pub(super) refused: std::sync::atomic::AtomicUsize,
 }
 
 /// A message is being routed: the face is not closed before this is dropped.
@@ -54,6 +57,11 @@ impl SessionGate {
             Ok(closed) => closed,
             Err(_) => blocking(|| self.closed.read().unwrap_or_else(|e| e.into_inner())),
         };
+        #[cfg(test)]
+        if *closed {
+            self.refused
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         (!*closed).then_some(Routing { _open: closed })
     }
 

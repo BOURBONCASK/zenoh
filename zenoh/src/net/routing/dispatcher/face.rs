@@ -697,6 +697,8 @@ impl Primitives for Face {
     }
 
     fn send_declare(&self, msg: &mut zenoh_protocol::network::Declare) {
+        #[cfg(test)]
+        propagation_hold::record(&self.tables, &msg.body);
         let ctrl_lock = zlock!(self.tables.ctrl_lock);
         match &mut msg.body {
             zenoh_protocol::network::DeclareBody::DeclareKeyExpr(m) => {
@@ -1154,6 +1156,34 @@ pub(crate) mod propagation_hold {
     /// (armed key, open, number held)
     static HOLD: Mutex<(Option<String>, bool, usize)> = Mutex::new((None, false, 0));
     static CV: Condvar = Condvar::new();
+    /// (runtime whose received queryable declarations are recorded, the records in order)
+    static RECORD: Mutex<(Option<String>, Vec<String>)> = Mutex::new((None, Vec::new()));
+
+    /// Records, in order, the queryable declarations (`+id`) and withdrawals (`-id`) that the
+    /// routing of the runtime `zid` receives from now on.
+    pub(crate) fn record_for(zid: &str) {
+        *RECORD.lock().unwrap() = (Some(zid.to_string()), vec![]);
+    }
+    pub(crate) fn recorded() -> Vec<String> {
+        RECORD.lock().unwrap().1.clone()
+    }
+    pub(crate) fn record(
+        tables: &crate::net::routing::dispatcher::tables::TablesLock,
+        body: &zenoh_protocol::network::DeclareBody,
+    ) {
+        use zenoh_protocol::network::DeclareBody;
+        let event = match body {
+            DeclareBody::DeclareQueryable(m) => format!("+{}", m.id),
+            DeclareBody::UndeclareQueryable(m) => format!("-{}", m.id),
+            _ => return,
+        };
+        let Some(zid) = RECORD.lock().unwrap().0.clone() else {
+            return;
+        };
+        if zenoh_core::zread!(tables.tables).data.zid.to_string() == zid {
+            RECORD.lock().unwrap().1.push(event);
+        }
+    }
 
     pub(crate) fn arm(key: &str) {
         *HOLD.lock().unwrap() = (Some(key.to_string()), false, 0);

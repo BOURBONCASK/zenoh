@@ -64,6 +64,17 @@ fn queryable_on_key(rt: &Runtime) -> Option<String> {
     found
 }
 
+/// Messages that the session's gate refused because its face was closed.
+fn refused(session: &std::sync::Arc<dyn zenoh_transport::TransportPeerEventHandler>) -> usize {
+    session
+        .as_any()
+        .downcast_ref::<super::RuntimeSession>()
+        .expect("the transport's callback is a runtime session")
+        .gate
+        .refused
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
 async fn wait_for<F: std::future::Future<Output = bool>>(what: &str, mut f: impl FnMut() -> F) {
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     while !f().await {
@@ -163,6 +174,7 @@ async fn run(quic: bool, literal: bool, za: &str, zb: &str, zc: &str) {
     }
 
     // 2. A closes its transport to C (independent teardown); C's session is closed (no redial)
+    let session = t.get_callback().unwrap().expect("C's session");
     let closing = tokio::spawn(async move { t.close().await });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while !closing.is_finished() && tokio::time::Instant::now() < deadline {
@@ -188,10 +200,20 @@ async fn run(quic: bool, literal: bool, za: &str, zb: &str, zc: &str) {
 
     let on_a = queryable_on_key(&a_rt);
     let on_b = queryable_on_key(&b_rt);
+    let refused = refused(&session);
     println!(
         "LATE-INGRESS RESULT quic={quic} literal={literal}: close returned before release={closed_before_release} \
-         C redialed meanwhile={redialed} A holds KEY={on_a:?} B holds KEY={on_b:?}"
+         C redialed meanwhile={redialed} refused by the gate={refused} A holds KEY={on_a:?} B holds KEY={on_b:?}"
     );
+    // QUIC: one stream per priority, whose reader the link close does not await (the transport
+    // does not expose the negotiated shape; this is its consequence). TCP: the close awaits it.
+    assert_eq!(
+        closed_before_release, quic,
+        "quic={quic}: the close did not run as the link's reader scheduling implies"
+    );
+    if closed_before_release {
+        assert!(refused >= 1, "the late message was not refused by the gate");
+    }
     assert!(
         on_a.is_none() && on_b.is_none(),
         "quic={quic} literal={literal}: a queryable of a closed face remains: A {on_a:?}, B {on_b:?}"
@@ -225,11 +247,12 @@ fn face_qabls_on_key(rt: &Runtime) -> Vec<(String, bool)> {
 
 /// Two teardown paths on one transport while a reader holds a full-key declaration:
 /// 1. A's reader of C's raw declaration (scope 0) is held after it took the callback;
-/// 2. A removes the transport's only link (`close_link`): the link list is now empty and the
-///    removal waits for the link to close;
-/// 3. A independently closes the whole transport (`close`), which finds the empty list, notifies
-///    the closure to routing and unregisters; it is joined;
-/// 4. the reader is released; the removal is joined.
+/// 2. A removes the transport's only link (`close_link`) and the removal is joined if it ends:
+///    where the link close does not wait for this reader, the removal deletes the transport and
+///    notifies routing; where it waits (a drain of the link's readers), the list stays empty;
+/// 3. A independently closes the whole transport (`close`); with the list empty, this is the
+///    deletion that notifies routing; it is joined;
+/// 4. the reader is released; a removal still running is joined. Both results must be `Ok`.
 ///
 /// Checks after convergence, and continuously from the release: no queryable on KEY on A (no
 /// face context, live or retired) and none on B.
@@ -311,37 +334,69 @@ async fn run_overlap(za: &str, zb: &str, zc: &str) {
     .await;
 
     // 2. the removal of the only link; the list is empty while the reader is held
+    let session = t.get_callback().unwrap().expect("C's session");
+    let c_face = {
+        let tables = zread!(a_rt.state.router.tables.tables);
+        let id = tables
+            .data
+            .faces
+            .values()
+            .find(|f| f.zid == c_zid)
+            .map(|f| f.id)
+            .expect("A's face for C");
+        id
+    };
     let link = links.into_iter().next().unwrap();
     let removal = {
         let t = t.clone();
         tokio::spawn(async move { t.close_link(link).await })
     };
     let deadline = tokio::time::Instant::now() + TIMEOUT;
-    let mut list_emptied_while_held = false;
+    // While the reader is held, the removal either leaves the transport alive with no link (it
+    // waits for the link's readers) or, as here, deletes it (the link close does not wait for a
+    // priority reader), after which the handle no longer resolves. Which one is recorded.
+    let mut list_state_while_held = "none";
     while tokio::time::Instant::now() < deadline {
-        let empty = t.get_links().map(|l| l.is_empty()).unwrap_or(true);
-        if empty {
-            list_emptied_while_held = gate.waiting() == 1;
+        let state = match t.get_links() {
+            Ok(l) if l.is_empty() => "empty",
+            Ok(_) => "",
+            Err(_) => "deleted",
+        };
+        if !state.is_empty() {
+            if gate.waiting() == 1 {
+                list_state_while_held = state;
+            }
             break;
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+    // The two teardown owners, in a fixed order: the removal, which does not wait for this
+    // reader (one stream per priority), ends first; its result is checked. Then the whole close.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !removal.is_finished() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(SLEEP).await;
+    }
     let removal_done_before_close = removal.is_finished();
+    let mut removal = Some(removal);
+    let mut removal_res = None;
+    if removal_done_before_close {
+        removal_res = Some(ztimeout!(removal.take().unwrap()).unwrap());
+    }
+    assert_eq!(
+        gate.waiting(),
+        1,
+        "the reader is still held after the removal"
+    );
 
     // 3. the independent close of the whole transport, joined
     let close_res = ztimeout!(t.close());
-    wait_for("A has no transport to C", || {
-        let m = m.clone();
-        async move { m.get_transport_unicast(&c_zid).await.is_none() }
-    })
-    .await;
-    let c_face_live = {
-        let tables = zread!(a_rt.state.router.tables.tables);
-        let live = tables.data.faces.values().any(|f| f.zid == c_zid);
-        live
-    };
+    // C may redial meanwhile; only its old face counts
+    let c_face_live = zread!(a_rt.state.router.tables.tables)
+        .data
+        .faces
+        .contains_key(&c_face);
     ztimeout!(c.close()).unwrap();
-    let removal_done_before_release = removal.is_finished();
+    let removal_done_before_release = removal.as_ref().map_or(true, |r| r.is_finished());
 
     // 4. release; watch A and B from the release on
     let watch = {
@@ -358,25 +413,37 @@ async fn run_overlap(za: &str, zb: &str, zc: &str) {
         })
     };
     gate.open();
-    let removal_res = ztimeout!(removal).unwrap();
+    if let Some(removal) = removal.take() {
+        removal_res = Some(ztimeout!(removal).unwrap());
+    }
+    let removal_res = removal_res.unwrap();
+    wait_for("the held message is refused", || {
+        let n = refused(&session);
+        async move { n >= 1 }
+    })
+    .await;
     let (seen_a, seen_b) = ztimeout!(watch).unwrap();
     let on_a = queryable_on_key(&a_rt);
     let faces_a = face_qabls_on_key(&a_rt);
     let on_b = queryable_on_key(&b_rt);
     println!(
-        "LATE-INGRESS OVERLAP RESULT: list emptied while held={list_emptied_while_held} \
+        "LATE-INGRESS OVERLAP RESULT: link list while held={list_state_while_held} \
          removal done before close={removal_done_before_close} before release={removal_done_before_release} \
          close={close_res:?} C face live after close={c_face_live} removal={removal_res:?} | \
          after release: positive on A seen={seen_a} on B seen={seen_b}; \
          end: A sources={on_a:?} A face ctxs (id, live)={faces_a:?} B sources={on_b:?}"
     );
-    assert!(
-        list_emptied_while_held,
-        "the schedule did not happen: the list was not empty while the reader was held"
+    assert_ne!(
+        list_state_while_held, "none",
+        "the schedule did not happen: the link list was not emptied while the reader was held"
     );
     assert!(
         !c_face_live,
         "A's face for C was not closed by the whole close"
+    );
+    assert!(
+        removal_done_before_close && removal_res.is_ok() && close_res.is_ok(),
+        "teardowns: removal ended first={removal_done_before_close} {removal_res:?}, close {close_res:?}"
     );
     assert!(
         !seen_a && !seen_b && on_a.is_none() && faces_a.is_empty() && on_b.is_none(),
@@ -420,6 +487,19 @@ fn queryable_on(rt: &Runtime, key: &str) -> Option<String> {
         .find(|(res, _)| res.expr() == key)
         .map(|(_, src)| format!("{src:?}"));
     found
+}
+
+/// The matching changes that D's listener has received so far, in order.
+async fn matching_events(
+    l: &crate::matching::MatchingListener<
+        crate::handlers::FifoChannelHandler<crate::matching::MatchingStatus>,
+    >,
+) -> Vec<bool> {
+    let mut v = vec![];
+    while let Ok(Ok(s)) = tokio::time::timeout(Duration::from_millis(300), l.recv_async()).await {
+        v.push(s.matching());
+    }
+    v
 }
 
 /// The close of a face overtakes the propagation of a declaration that the face made just before:
@@ -470,8 +550,9 @@ async fn run_propagation(za: &str, zb: &str, zc: &str) {
     cd.insert_json5("connect/endpoints", &format!(r#"["{}"]"#, loc("tcp")))
         .unwrap();
     let d = ztimeout!(crate::open(cd)).unwrap();
+    let d_zid = d.zid().to_string();
     let querier = ztimeout!(d.declare_querier(KEY2)).unwrap();
-    let _matching = ztimeout!(querier.matching_listener()).unwrap();
+    let matching = ztimeout!(querier.matching_listener()).unwrap();
     let m = a_rt.manager().clone();
     wait_for("A has C", || {
         let m = m.clone();
@@ -482,8 +563,37 @@ async fn run_propagation(za: &str, zb: &str, zc: &str) {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(queryable_on(&a_rt, KEY2).is_none() && queryable_on(&b_rt, KEY2).is_none());
 
-    // 1. C's declaration is registered on A; its propagation to B is held
+    // D's interest is installed and served: a queryable of B on KEY2 appears on D and goes
+    let probe = ztimeout!(b.declare_queryable(KEY2)).unwrap();
+    wait_for("D matches B's probe", || {
+        let q = &querier;
+        async move { ztimeout!(q.matching_status()).unwrap().matching() }
+    })
+    .await;
+    drop(probe);
+    wait_for("D no longer matches", || {
+        let q = &querier;
+        async move { !ztimeout!(q.matching_status()).unwrap().matching() }
+    })
+    .await;
+    let warmup = matching_events(&matching).await;
+    assert_eq!(warmup, [true, false], "D's matching events for B's probe");
+    propagation_hold::record_for(&d_zid);
+    wait_for("the probe is gone from A and B", || {
+        let gone = queryable_on(&a_rt, KEY2).is_none() && queryable_on(&b_rt, KEY2).is_none();
+        async move { gone }
+    })
+    .await;
+
+    // 1. C's declaration is registered on A; its propagation to D is held (released on any exit)
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            propagation_hold::open();
+        }
+    }
     propagation_hold::arm(KEY2);
+    let _release = Release;
     {
         use zenoh_protocol::network::{
             declare::queryable::ext::QueryableInfoType, ext, Declare, DeclareBody,
@@ -530,15 +640,29 @@ async fn run_propagation(za: &str, zb: &str, zc: &str) {
     let on_a = queryable_on(&a_rt, KEY2);
     let on_b = queryable_on(&b_rt, KEY2);
     let d_matching = ztimeout!(querier.matching_status()).unwrap().matching();
+    // what D's routing received, in order: the declaration then its withdrawal (`+id`, `-id`);
+    // a withdrawal that overtakes the declaration (`-id`, `+id`) leaves D matching. D's
+    // matching listener may coalesce a declaration and its withdrawal: it is only printed.
+    let d_received = propagation_hold::recorded();
+    let d_events = matching_events(&matching).await;
     println!(
         "LATE-PROPAGATION RESULT: registered on A while held={registered_on_a} \
          close returned before release={closed_before_release} B before release={on_b_before:?} \
          D matching before release={d_before} | \
-         end: A holds KEY2={on_a:?} B holds KEY2={on_b:?} D matching={d_matching}"
+         end: A holds KEY2={on_a:?} B holds KEY2={on_b:?} D matching={d_matching} D received={d_received:?} D events={d_events:?}"
     );
     assert!(
         on_a.is_none() && on_b.is_none() && !d_matching,
         "a queryable of a closed face remains: A {on_a:?}, B {on_b:?}, D matching {d_matching}"
+    );
+    let id = d_received
+        .first()
+        .map(|e| e[1..].to_string())
+        .unwrap_or_default();
+    assert_eq!(
+        d_received,
+        [format!("+{id}"), format!("-{id}")],
+        "D received the declaration, then its withdrawal"
     );
     drop(querier);
     ztimeout!(d.close()).unwrap();
