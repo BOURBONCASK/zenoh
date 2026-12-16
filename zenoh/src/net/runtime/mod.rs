@@ -1371,3 +1371,6 @@ impl From<DynamicRuntime> for GenericRuntime {
         }
     }
 }
+
+#[cfg(all(test, feature = "test", feature = "transport_tcp"))]
+mod late_close_tests;
